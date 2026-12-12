@@ -339,7 +339,7 @@ fn test_postgres_seaorm_entities_round_trip() {
         use chrono::{FixedOffset, Utc};
         use ferrotune::db::entity;
         use sea_orm::ActiveValue::Set;
-        use sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait};
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
         let database = db::create_pool(&config)
             .await
@@ -510,6 +510,62 @@ fn test_postgres_seaorm_entities_round_trip() {
         assert_eq!(episodes[0].title, "Renamed");
         assert_eq!(episodes[0].song_id.as_deref(), Some("song-pg"));
         assert_eq!(episodes[0].first_seen_at, episode.first_seen_at);
+
+        // Subscriptions: a per-field update, then unsubscribing discards the
+        // subscriber's episodes of the feed and removes the subscription.
+        let subscriber = entity::users::ActiveModel {
+            username: Set("podcast-subscriber".to_string()),
+            password_hash: Set("x".to_string()),
+            is_admin: Set(false),
+            ..Default::default()
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        let subscription = podcasts::create_subscription(
+            &database,
+            subscriber.id,
+            feed.id,
+            "archive",
+            None,
+            None,
+            &["news".to_string()],
+        )
+        .await
+        .unwrap();
+        podcasts::update_subscription(
+            &database,
+            subscription.id,
+            "rolling",
+            Some(3),
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap();
+        let updated =
+            podcasts::find_subscription_for_user(&database, subscriber.id, subscription.id)
+                .await
+                .unwrap()
+                .expect("subscription should be found for its user");
+        assert_eq!(updated.retention, "rolling");
+        assert_eq!(updated.rolling_count, Some(3));
+        assert!(updated.paused);
+
+        podcasts::unsubscribe(&database, &updated).await.unwrap();
+        let discarded = entity::podcast_episode_user_states::Entity::find()
+            .filter(entity::podcast_episode_user_states::Column::UserId.eq(subscriber.id))
+            .filter(entity::podcast_episode_user_states::Column::Discarded.eq(true))
+            .count(conn)
+            .await
+            .unwrap();
+        assert_eq!(discarded, 1);
+        assert!(
+            podcasts::find_subscription_for_user(&database, subscriber.id, subscription.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     });
 }
 

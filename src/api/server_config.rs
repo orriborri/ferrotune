@@ -6,6 +6,7 @@
 
 use crate::api::auth::FerrotuneAuthenticatedUser;
 use crate::api::AppState;
+use crate::db::repo::browse;
 use crate::db::repo::config as config_repo;
 use crate::error::{Error, FerrotuneApiError, FerrotuneApiResult};
 use axum::extract::State;
@@ -26,6 +27,7 @@ const KEY_MAX_COVER_SIZE: &str = "cache.max_cover_size";
 const KEY_READONLY_TAGS: &str = "music.readonly_tags";
 const KEY_ALLOW_FILE_DELETION: &str = "music.allow_file_deletion";
 const KEY_INITIAL_SETUP_COMPLETE: &str = "initial_setup_complete";
+const KEY_PODCAST_LIBRARY_FOLDER_ID: &str = "podcast.library_folder_id";
 
 /// Server configuration response
 #[derive(Serialize, TS)]
@@ -50,6 +52,9 @@ pub struct ServerConfigResponse {
     pub database_path: String,
     /// Cache path (read-only, from runtime startup config)
     pub cache_path: String,
+    /// Music folder holding Downloaded Episodes; null while podcasts are off
+    #[ts(type = "number | null")]
+    pub podcast_library_folder_id: Option<i64>,
 }
 
 /// Request to update server configuration
@@ -67,6 +72,10 @@ pub struct UpdateServerConfigRequest {
     pub allow_file_deletion: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configured: Option<bool>,
+    /// Must be an enabled music folder
+    #[ts(type = "number | null")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub podcast_library_folder_id: Option<i64>,
 }
 
 /// Get server configuration from database
@@ -115,6 +124,21 @@ pub async fn is_file_deletion_enabled(state: &AppState) -> bool {
     )
 }
 
+/// The Podcast Library, or `None` while unset, or once its music folder is
+/// deleted or disabled.
+pub async fn get_podcast_library_folder_id(state: &AppState) -> Option<i64> {
+    let folder_id: Option<i64> = parse_json(
+        get_config_value(&state.database, KEY_PODCAST_LIBRARY_FOLDER_ID).await,
+        None,
+    );
+    let folder_id = folder_id?;
+    browse::get_enabled_music_folder(&state.database, folder_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|_| folder_id)
+}
+
 /// Get the configured maximum cover art size in pixels.
 pub async fn get_max_cover_size(state: &AppState) -> u32 {
     parse_json(
@@ -154,6 +178,7 @@ pub async fn get_server_config(
         get_config_value(database, KEY_INITIAL_SETUP_COMPLETE).await,
         DEFAULT_CONFIGURED,
     );
+    let podcast_library_folder_id = get_podcast_library_folder_id(&state).await;
 
     Ok(Json(ServerConfigResponse {
         server_name,
@@ -165,6 +190,7 @@ pub async fn get_server_config(
         configured,
         database_path: state.config.database.connection_label(),
         cache_path: state.config.cache.path.to_string_lossy().to_string(),
+        podcast_library_folder_id,
     }))
 }
 
@@ -211,6 +237,23 @@ pub async fn update_server_config(
             database,
             KEY_INITIAL_SETUP_COMPLETE,
             &configured.to_string(),
+        )
+        .await?;
+    }
+    if let Some(folder_id) = request.podcast_library_folder_id {
+        if browse::get_enabled_music_folder(database, folder_id)
+            .await?
+            .is_none()
+        {
+            return Err(Error::InvalidRequest(format!(
+                "Music folder {folder_id} not found or disabled"
+            ))
+            .into());
+        }
+        set_config_value(
+            database,
+            KEY_PODCAST_LIBRARY_FOLDER_ID,
+            &folder_id.to_string(),
         )
         .await?;
     }

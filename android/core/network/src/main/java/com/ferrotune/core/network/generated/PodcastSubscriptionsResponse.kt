@@ -7,10 +7,6 @@ package com.ferrotune.core.network.generated
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class PodcastFeedInfo(
-    val id: Long,
-    val url: String,
-    val title: String? = null,
-    val lastCheckedAt: String? = null,
-    val lastError: String? = null,
+data class PodcastSubscriptionsResponse(
+    val subscriptions: List<PodcastSubscriptionInfo>,
 )

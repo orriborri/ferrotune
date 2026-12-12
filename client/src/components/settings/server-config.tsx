@@ -120,6 +120,7 @@ export function ServerConfig() {
           ? allowFileDeletion
           : null,
       configured: null,
+      podcastLibraryFolderId: null,
     };
 
     updateMutation.mutate(updates);

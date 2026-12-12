@@ -3,4 +3,8 @@
 /**
  * Request to update server configuration
  */
-export type UpdateServerConfigRequest = { serverName: string | null, maxCoverSize: number | null, readonlyTags: boolean | null, allowFileDeletion: boolean | null, configured: boolean | null, };
+export type UpdateServerConfigRequest = { serverName: string | null, maxCoverSize: number | null, readonlyTags: boolean | null, allowFileDeletion: boolean | null, configured: boolean | null, 
+/**
+ * Must be an enabled music folder
+ */
+podcastLibraryFolderId: number | null, };

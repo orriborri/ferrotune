@@ -17,4 +17,5 @@ data class ServerConfigResponse(
     val configured: Boolean,
     val databasePath: String,
     val cachePath: String,
+    val podcastLibraryFolderId: Long? = null,
 )

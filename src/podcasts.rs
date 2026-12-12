@@ -282,7 +282,7 @@ fn into_episode(item: Item) -> Option<Episode> {
 }
 
 /// Removes repeats, keeping the first occurrence of each.
-fn dedupe(items: Vec<String>) -> Vec<String> {
+pub fn dedupe(items: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     items
         .into_iter()
@@ -343,19 +343,31 @@ pub fn http_client() -> reqwest::Client {
         .expect("static reqwest client config")
 }
 
+/// Largest feed body read; a bigger response is an error, not a truncated parse.
+const MAX_FEED_BYTES: usize = 20 * 1024 * 1024;
+
+// shortcut: any podcast user can make the server GET arbitrary URLs incl. LAN; reject non-global IPs if untrusted users get access
 pub async fn fetch_feed(http: &reqwest::Client, url: &str) -> Result<Feed, String> {
-    let response = http
+    let mut response = http
         .get(url)
         .timeout(Duration::from_secs(60))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("Failed to fetch feed: {e}"))?;
-    let body = response
-        .text()
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("Failed to read feed: {e}"))?;
-    parse_feed(&body)
+        .map_err(|e| format!("Failed to read feed: {e}"))?
+    {
+        if body.len() + chunk.len() > MAX_FEED_BYTES {
+            return Err(format!("Feed is larger than {MAX_FEED_BYTES} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // shortcut: assumes UTF-8 (non-UTF-8 feeds get replacement characters); decode by charset if one shows up.
+    parse_feed(&String::from_utf8_lossy(&body))
 }
 
 /// Fetches the feed and stores its metadata and episodes. Nothing is deleted.

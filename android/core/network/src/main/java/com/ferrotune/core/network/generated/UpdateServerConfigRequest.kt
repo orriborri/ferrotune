@@ -13,4 +13,5 @@ data class UpdateServerConfigRequest(
     val readonlyTags: Boolean? = null,
     val allowFileDeletion: Boolean? = null,
     val configured: Boolean? = null,
+    val podcastLibraryFolderId: Long? = null,
 )

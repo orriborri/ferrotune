@@ -3,7 +3,9 @@
 use chrono::Utc;
 use sea_orm::sea_query::{NullOrdering, OnConflict};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, Order, QueryFilter, QueryOrder,
+    ActiveModelTrait,
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, ConnectionTrait, EntityTrait, Order, QueryFilter, QueryOrder, QuerySelect,
     TransactionTrait,
 };
 
@@ -90,12 +92,10 @@ pub async fn record_check(database: &Database, id: i64, error: Option<&str>) -> 
     Ok(())
 }
 
-/// Removes a feed and, through cascades, its episodes and subscriptions.
-pub async fn delete_feed(database: &Database, id: i64) -> Result<bool> {
-    let result = podcast_feeds::Entity::delete_by_id(id)
-        .exec(database.conn())
-        .await?;
-    Ok(result.rows_affected > 0)
+pub async fn find_feed_by_id(database: &Database, id: i64) -> Result<Option<PodcastFeed>> {
+    Ok(podcast_feeds::Entity::find_by_id(id)
+        .one(database.conn())
+        .await?)
 }
 
 /// Adds new episodes by (feed, guid) and refreshes the metadata of known ones.
@@ -183,8 +183,10 @@ pub async fn create_subscription(
     retention: &str,
     rolling_count: Option<i64>,
     backlog_count: Option<i64>,
+    labels: &[String],
 ) -> Result<PodcastSubscription> {
-    Ok(entity::podcast_subscriptions::ActiveModel {
+    let txn = database.conn().begin().await?;
+    let subscription = entity::podcast_subscriptions::ActiveModel {
         user_id: Set(user_id),
         feed_id: Set(feed_id),
         retention: Set(retention.to_string()),
@@ -194,8 +196,11 @@ pub async fn create_subscription(
         subscribed_at: Set(Utc::now().fixed_offset()),
         ..Default::default()
     }
-    .insert(database.conn())
-    .await?)
+    .insert(&txn)
+    .await?;
+    replace_labels(&txn, subscription.id, labels).await?;
+    txn.commit().await?;
+    Ok(subscription)
 }
 
 pub async fn find_subscription(
@@ -238,37 +243,119 @@ pub async fn list_subscriptions_for_feed(
         .await?)
 }
 
-/// Replaces the subscription's labels.
-pub async fn set_labels(
+/// Finds a subscription only if it belongs to `user_id`, so other users' ids read as missing.
+pub async fn find_subscription_for_user(
     database: &Database,
+    user_id: i64,
+    id: i64,
+) -> Result<Option<PodcastSubscription>> {
+    use entity::podcast_subscriptions::{Column, Entity};
+
+    Ok(Entity::find_by_id(id)
+        .filter(Column::UserId.eq(user_id))
+        .one(database.conn())
+        .await?)
+}
+
+/// Sets the retention, and pauses or resumes when `paused` is given. Replaces
+/// the labels when `labels` is given.
+pub async fn update_subscription(
+    database: &Database,
+    id: i64,
+    retention: &str,
+    rolling_count: Option<i64>,
+    paused: Option<bool>,
+    labels: Option<&[String]>,
+) -> Result<()> {
+    let txn = database.conn().begin().await?;
+    entity::podcast_subscriptions::ActiveModel {
+        id: Set(id),
+        retention: Set(retention.to_string()),
+        rolling_count: Set(rolling_count),
+        paused: paused.map_or(NotSet, Set),
+        ..Default::default()
+    }
+    .update(&txn)
+    .await?;
+    if let Some(labels) = labels {
+        replace_labels(&txn, id, labels).await?;
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
+pub async fn list_labels(database: &Database, subscription_id: i64) -> Result<Vec<String>> {
+    use entity::podcast_subscription_labels::{Column, Entity};
+
+    Ok(Entity::find()
+        .select_only()
+        .column(Column::Label)
+        .filter(Column::SubscriptionId.eq(subscription_id))
+        .order_by_asc(Column::Label)
+        .into_tuple::<String>()
+        .all(database.conn())
+        .await?)
+}
+
+/// Replaces the subscription's labels. Runs on the caller's transaction.
+async fn replace_labels<C: ConnectionTrait>(
+    conn: &C,
     subscription_id: i64,
     labels: &[String],
 ) -> Result<()> {
     use entity::podcast_subscription_labels::{ActiveModel, Column, Entity};
 
-    let txn = database.conn().begin().await?;
     Entity::delete_many()
         .filter(Column::SubscriptionId.eq(subscription_id))
-        .exec(&txn)
+        .exec(conn)
         .await?;
     if !labels.is_empty() {
         Entity::insert_many(labels.iter().map(|label| ActiveModel {
             subscription_id: Set(subscription_id),
             label: Set(label.clone()),
         }))
-        .exec(&txn)
+        .exec(conn)
         .await?;
     }
-    txn.commit().await?;
     Ok(())
 }
 
-/// Removes a subscription; returns whether it existed.
-pub async fn delete_subscription(database: &Database, id: i64) -> Result<bool> {
-    let result = entity::podcast_subscriptions::Entity::delete_by_id(id)
-        .exec(database.conn())
+/// Unsubscribes: marks every known episode of the feed discarded for the
+/// subscriber, leaving played and position alone, then removes the
+/// subscription. Other users' state is untouched.
+pub async fn unsubscribe(database: &Database, subscription: &PodcastSubscription) -> Result<()> {
+    use entity::podcast_episode_user_states::{ActiveModel, Column, Entity};
+
+    let txn = database.conn().begin().await?;
+    let episode_ids = entity::podcast_episodes::Entity::find()
+        .select_only()
+        .column(entity::podcast_episodes::Column::Id)
+        .filter(entity::podcast_episodes::Column::FeedId.eq(subscription.feed_id))
+        .into_tuple::<i64>()
+        .all(&txn)
         .await?;
-    Ok(result.rows_affected > 0)
+    // Chunked to stay under SQLite's bound-parameter limit.
+    for chunk in episode_ids.chunks(100) {
+        Entity::insert_many(chunk.iter().map(|&episode_id| ActiveModel {
+            user_id: Set(subscription.user_id),
+            episode_id: Set(episode_id),
+            discarded: Set(true),
+            updated_at: Set(Utc::now().fixed_offset()),
+            ..Default::default()
+        }))
+        .on_conflict(
+            OnConflict::columns([Column::UserId, Column::EpisodeId])
+                .update_columns([Column::Discarded, Column::UpdatedAt])
+                .to_owned(),
+        )
+        .exec(&txn)
+        .await?;
+    }
+    entity::podcast_subscriptions::Entity::delete_by_id(subscription.id)
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 pub async fn get_episode_state(
@@ -385,9 +472,10 @@ mod tests {
         .await
         .unwrap();
 
-        let subscription = create_subscription(&database, 1, stored.id, "rolling", Some(5), None)
-            .await
-            .unwrap();
+        let subscription =
+            create_subscription(&database, 1, stored.id, "rolling", Some(5), None, &[])
+                .await
+                .unwrap();
         assert!(find_subscription(&database, 1, stored.id)
             .await
             .unwrap()
@@ -407,12 +495,26 @@ mod tests {
             1
         );
 
-        set_labels(&database, subscription.id, &["news".into(), "tech".into()])
-            .await
-            .unwrap();
-        set_labels(&database, subscription.id, &["tech".into()])
-            .await
-            .unwrap();
+        update_subscription(
+            &database,
+            subscription.id,
+            "rolling",
+            Some(5),
+            None,
+            Some(&["news".into(), "tech".into()]),
+        )
+        .await
+        .unwrap();
+        update_subscription(
+            &database,
+            subscription.id,
+            "rolling",
+            Some(5),
+            None,
+            Some(&["tech".into()]),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             entity::podcast_subscription_labels::Entity::find()
                 .all(database.conn())
@@ -422,12 +524,14 @@ mod tests {
             1
         );
 
-        assert!(delete_subscription(&database, subscription.id)
-            .await
-            .unwrap());
+        unsubscribe(&database, &subscription).await.unwrap();
         assert!(find_subscription(&database, 1, stored.id)
             .await
             .unwrap()
             .is_none());
+        assert!(list_labels(&database, subscription.id)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

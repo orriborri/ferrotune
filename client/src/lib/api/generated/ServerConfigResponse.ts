@@ -39,4 +39,8 @@ databasePath: string,
 /**
  * Cache path (read-only, from runtime startup config)
  */
-cachePath: string, };
+cachePath: string, 
+/**
+ * Music folder holding Downloaded Episodes; null while podcasts are off
+ */
+podcastLibraryFolderId: number | null, };
