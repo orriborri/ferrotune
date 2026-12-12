@@ -275,10 +275,19 @@ fn sql_execute(server: &TestServer, sql: &str) {
         });
 }
 
-/// The id of the first music folder, which the test server seeds.
-fn first_folder_id(api: &Api) -> i64 {
-    let folders: Value = api.get("music-folders").json().unwrap();
-    folders["musicFolders"][0]["id"].as_i64().unwrap()
+/// A new, empty music folder in the temp dir, so downloads never land in tests/fixtures.
+fn temp_music_folder(api: &Api, name: &str) -> i64 {
+    let dir = std::env::temp_dir().join(format!("podcast-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder: Value = api
+        .post(
+            "music-folders",
+            json!({ "name": "Podcasts", "path": dir.display().to_string() }),
+        )
+        .json()
+        .unwrap();
+    folder["id"].as_i64().unwrap()
 }
 
 fn choose_podcast_library(api: &Api, folder_id: i64) {
@@ -291,7 +300,7 @@ fn podcasts_are_off_until_an_admin_chooses_a_library_the_user_can_access() {
     let feed_url = spawn_feed_server().url("/feed.xml");
     let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
     let admin = admin_api(&server);
-    let folder_id = first_folder_id(&admin);
+    let folder_id = temp_music_folder(&admin, "off-until-chosen");
     let user_id = admin.create_user("podcast-listener");
     let listener = admin.as_user("podcast-listener");
     let admin_id = sql_scalar(
@@ -530,7 +539,7 @@ fn subscriptions_validate_retention_and_stay_per_user() {
     let feed_base = spawn_feed_server().base;
     let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
     let admin = admin_api(&server);
-    choose_podcast_library(&admin, first_folder_id(&admin));
+    choose_podcast_library(&admin, temp_music_folder(&admin, "subscriptions"));
     admin.create_user("subscriber-b");
     let user_b = admin.as_user("subscriber-b");
     let feed_url = format!("{feed_base}/feed.xml");
@@ -691,7 +700,7 @@ fn unsubscribing_discards_only_the_users_episodes_and_keeps_their_progress() {
     let feed_base = spawn_feed_server().base;
     let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
     let admin = admin_api(&server);
-    choose_podcast_library(&admin, first_folder_id(&admin));
+    choose_podcast_library(&admin, temp_music_folder(&admin, "unsubscribing"));
     admin.create_user("subscriber-b");
     let user_b = admin.as_user("subscriber-b");
     let feed_url = format!("{feed_base}/feed.xml");
@@ -1961,5 +1970,238 @@ fn a_feed_without_a_length_takes_the_songs_length() {
         .json()
         .unwrap();
     assert_eq!(at_end["played"], true, "{at_end}");
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+/// The titles of the songs in a search or random-song response's `song` list.
+fn song_titles(body: &Value, key: &str) -> Vec<String> {
+    body[key]
+        .as_array()
+        .map(|songs| {
+            songs
+                .iter()
+                .map(|song| song["title"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn search_titles(api: &Api, query: &str) -> Vec<String> {
+    let body: Value = api
+        .get(&format!("search?query={query}&songCount=50"))
+        .json()
+        .unwrap();
+    song_titles(&body["searchResult"], "song")
+}
+
+#[test]
+fn a_podcast_song_is_visible_only_to_users_who_want_its_episode() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "visibility");
+    admin.create_user("archive-listener");
+    admin.create_user("stranger");
+    let listener = admin.as_user("archive-listener");
+    let stranger = admin.as_user("stranger");
+    let url = feeds.url("/feed.xml");
+
+    subscribe_and_check(&listener, &url, "archive", None);
+    let rolling = subscribe_and_check(&admin, &url, "rolling", Some(1));
+    // Rolling 1 wants only Two; One is kept by the archive listener alone.
+    let song_one = sql_text(
+        &server,
+        "SELECT song_id FROM podcast_episodes WHERE title = 'Episode One'",
+    )
+    .unwrap();
+    let song_two = sql_text(
+        &server,
+        "SELECT song_id FROM podcast_episodes WHERE title = 'Episode Two'",
+    )
+    .unwrap();
+
+    assert_eq!(admin.get(&format!("songs/{song_two}")).status(), 200);
+    assert_eq!(admin.get(&format!("songs/{song_one}")).status(), 404);
+    assert_eq!(admin.get(&format!("stream?id={song_one}")).status(), 404);
+    assert_eq!(search_titles(&admin, "Episode"), ["Episode Two"]);
+
+    assert_eq!(listener.get(&format!("songs/{song_one}")).status(), 200);
+
+    // Nobody subscribed: no song, stream, or search hit for the show.
+    for song in [&song_one, &song_two] {
+        assert_eq!(stranger.get(&format!("songs/{song}")).status(), 404);
+        assert_eq!(stranger.get(&format!("stream?id={song}")).status(), 404);
+    }
+    assert!(search_titles(&stranger, "Episode").is_empty());
+    // The artist and album are found by a user who Wants the episode, so the empty result is real.
+    let control: Value = admin.get("search?query=Test%20Author").json().unwrap();
+    assert!(!control["searchResult"]["artist"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // Empty lists may be omitted from the response.
+    let found: Value = stranger.get("search?query=Test%20Author").json().unwrap();
+    for key in ["artist", "album"] {
+        let hits = found["searchResult"][key].as_array();
+        assert!(hits.is_none_or(|hits| hits.is_empty()), "{key}: {found}");
+    }
+
+    // Fetching One makes it Wanted by Rolling 1, so the admin sees it now.
+    let one = episode_id(&admin, rolling, "Episode One");
+    assert_eq!(
+        admin
+            .post(&format!("podcasts/episodes/{one}/fetch"), json!({}))
+            .status(),
+        200
+    );
+    assert_eq!(admin.get(&format!("songs/{song_one}")).status(), 200);
+    assert_eq!(admin.get(&format!("stream?id={song_one}")).status(), 200);
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn podcast_songs_stay_out_of_random_songs_and_smart_playlists_unless_a_rule_names_the_library() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "music-wide");
+    let url = feeds.url("/feed.xml");
+    let plain_rules = json!({ "logic": "and", "conditions": [
+        { "field": "playCount", "operator": "greaterOrEqual", "value": 0 }
+    ] });
+    let plain: Value = admin
+        .post(
+            "smart-playlists",
+            json!({ "name": "Plain", "rules": plain_rules }),
+        )
+        .json()
+        .unwrap();
+    let plain_id = plain["id"].as_str().unwrap().to_string();
+    let total = |id: &str| -> i64 {
+        admin
+            .get(&format!("smart-playlists/{id}/songs"))
+            .json::<Value>()
+            .unwrap()["totalCount"]
+            .as_i64()
+            .unwrap()
+    };
+    let before = total(&plain_id);
+
+    subscribe_and_check(&admin, &url, "archive", None);
+    assert_eq!(
+        sql_scalar(
+            &server,
+            "SELECT COUNT(*) FROM songs WHERE file_path LIKE 'Test Show/%'"
+        ),
+        Some(2)
+    );
+
+    // Podcast songs never come up in random songs or in a plain smart playlist.
+    let random: Value = admin.get("songs/random?size=500").json().unwrap();
+    assert!(song_titles(&random, "song")
+        .iter()
+        .all(|title| !title.starts_with("Episode")));
+    assert_eq!(total(&plain_id), before);
+
+    // A rule naming the Podcast Library brings them back.
+    let folder_id = sql_scalar(
+        &server,
+        "SELECT music_folder_id FROM songs WHERE file_path LIKE 'Test Show/%' LIMIT 1",
+    )
+    .unwrap();
+    let named: Value = admin
+        .post(
+            "smart-playlists",
+            json!({ "name": "Podcasts", "rules": { "logic": "and", "conditions": [
+                { "field": "playCount", "operator": "greaterOrEqual", "value": 0 },
+                { "field": "musicFolder", "operator": "eq", "value": folder_id }
+            ] } }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(total(named["id"].as_str().unwrap()), 2);
+    // An OR rule that names the library still brings the podcast songs in.
+    let either: Value = admin
+        .post(
+            "smart-playlists",
+            json!({ "name": "Either", "rules": { "logic": "or", "conditions": [
+                { "field": "playCount", "operator": "greaterOrEqual", "value": 0 },
+                { "field": "musicFolder", "operator": "eq", "value": folder_id }
+            ] } }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(total(either["id"].as_str().unwrap()), before + 2);
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn album_artist_and_playlist_views_hide_a_show_from_users_who_do_not_want_it() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "views");
+    admin.create_user("archive-listener");
+    admin.create_user("stranger");
+    let listener = admin.as_user("archive-listener");
+    let stranger = admin.as_user("stranger");
+    let url = feeds.url("/feed.xml");
+    subscribe_and_check(&listener, &url, "archive", None);
+    let song_one = sql_text(
+        &server,
+        "SELECT song_id FROM podcast_episodes WHERE title = 'Episode One'",
+    )
+    .unwrap();
+    let song_two = sql_text(
+        &server,
+        "SELECT song_id FROM podcast_episodes WHERE title = 'Episode Two'",
+    )
+    .unwrap();
+
+    // The archive listener's playlist holds both episodes, and the admin wants neither yet.
+    let playlist: Value = listener
+        .post(
+            "playlists",
+            json!({ "name": "Shows", "entries": [{ "songId": song_one }, { "songId": song_two }] }),
+        )
+        .json()
+        .unwrap();
+    let playlist_id = playlist["playlistId"].as_str().unwrap().to_string();
+    subscribe_and_check(&admin, &url, "rolling", Some(1));
+
+    // Album and artist lists: the stranger sees no show, the listener does.
+    let artists_of = |api: &Api| api.get("artists").text().unwrap();
+    assert!(!artists_of(&stranger).contains("Test Author"));
+    assert!(artists_of(&listener).contains("Test Author"));
+    let albums_of = |api: &Api| {
+        api.get("albums?type=alphabeticalByName&size=500")
+            .text()
+            .unwrap()
+    };
+    assert!(!albums_of(&stranger).contains("Test Show"));
+    assert!(albums_of(&listener).contains("Test Show"));
+
+    // A queue from the playlist, sorted by plays, does not hand the admin the hidden episode.
+    let started: Value = admin
+        .post(
+            "queue/start",
+            json!({
+                "sessionId": "podcast-views-session",
+                "sourceType": "playlist",
+                "sourceId": playlist_id,
+                "startIndex": 0,
+                "sort": { "field": "playCount", "direction": "desc" }
+            }),
+        )
+        .json()
+        .unwrap();
+    let queued: Vec<String> = started["window"]["songs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["song"]["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!queued.contains(&song_one), "{started}");
+    assert!(queued.contains(&song_two), "{started}");
     let _ = std::fs::remove_dir_all(&library);
 }

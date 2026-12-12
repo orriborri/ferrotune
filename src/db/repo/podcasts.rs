@@ -484,11 +484,108 @@ pub async fn unsubscribe(database: &Database, subscription: &PodcastSubscription
         .exec(&txn)
         .await?;
     }
+    entity::podcast_episode_wanted::Entity::delete_many()
+        .filter(entity::podcast_episode_wanted::Column::UserId.eq(subscription.user_id))
+        .filter(
+            entity::podcast_episode_wanted::Column::EpisodeId.in_subquery(
+                entity::podcast_episodes::Entity::find()
+                    .select_only()
+                    .column(entity::podcast_episodes::Column::Id)
+                    .filter(entity::podcast_episodes::Column::FeedId.eq(subscription.feed_id))
+                    .into_query(),
+            ),
+        )
+        .exec(&txn)
+        .await?;
     entity::podcast_subscriptions::Entity::delete_by_id(subscription.id)
         .exec(&txn)
         .await?;
     txn.commit().await?;
     Ok(())
+}
+
+/// Whether `user_id` may see the song as a Podcast Library song: true for any
+/// other song, and for a Podcast Library song the user Wants. Missing songs are false.
+pub async fn podcast_song_visible_to(
+    database: &Database,
+    user_id: i64,
+    song_id: &str,
+) -> Result<bool> {
+    Ok(entity::songs::Entity::find()
+        .select_only()
+        .column(entity::songs::Column::Id)
+        .filter(entity::songs::Column::Id.eq(song_id))
+        .filter(Expr::cust(podcast_song_visible_sql("songs.id", user_id)))
+        .into_tuple::<String>()
+        .one(database.conn())
+        .await?
+        .is_some())
+}
+
+/// Whether an Episode points at this song, i.e. it is a Podcast Library song.
+pub async fn is_podcast_song(database: &Database, song_id: &str) -> Result<bool> {
+    Ok(entity::podcast_episodes::Entity::find()
+        .filter(entity::podcast_episodes::Column::SongId.eq(song_id))
+        .one(database.conn())
+        .await?
+        .is_some())
+}
+
+/// Replaces the Wanted rows of every Episode of `feed_id` with `wanted`
+/// (user id, episode id), in one transaction.
+pub async fn replace_wanted(
+    database: &Database,
+    feed_id: i64,
+    wanted: &[(i64, i64)],
+) -> Result<()> {
+    use entity::podcast_episode_wanted::{ActiveModel, Column, Entity};
+
+    let txn = database.conn().begin().await?;
+    Entity::delete_many()
+        .filter(
+            Column::EpisodeId.in_subquery(
+                entity::podcast_episodes::Entity::find()
+                    .select_only()
+                    .column(entity::podcast_episodes::Column::Id)
+                    .filter(entity::podcast_episodes::Column::FeedId.eq(feed_id))
+                    .into_query(),
+            ),
+        )
+        .exec(&txn)
+        .await?;
+    // Chunked to stay under SQLite's bound-parameter limit.
+    for chunk in wanted.chunks(100) {
+        // A concurrent refresh may have written the same row since our delete.
+        Entity::insert_many(chunk.iter().map(|&(user_id, episode_id)| ActiveModel {
+            user_id: Set(user_id),
+            episode_id: Set(episode_id),
+        }))
+        .on_conflict(
+            OnConflict::columns([Column::UserId, Column::EpisodeId])
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec(&txn)
+        .await?;
+    }
+    txn.commit().await?;
+    Ok(())
+}
+
+/// SQL condition on a song id expression (e.g. `songs.id`): the song is not a
+/// Podcast Library song, or `user_id` Wants its Episode. Inlines the id, which
+/// is an i64 from the auth layer, so it adds no bind parameter.
+pub fn podcast_song_visible_sql(song_id: &'static str, user_id: i64) -> String {
+    format!(
+        "({} OR EXISTS (SELECT 1 FROM podcast_episodes pe JOIN podcast_episode_wanted w ON w.episode_id = pe.id WHERE pe.song_id = {song_id} AND w.user_id = {user_id}))",
+        not_podcast_song_sql(song_id)
+    )
+}
+
+/// SQL condition on a song id expression (e.g. `songs.id`): no Episode points
+/// at the song, i.e. it is not a Podcast Library song. Music-wide features use this.
+pub fn not_podcast_song_sql(song_id: &'static str) -> String {
+    format!("NOT EXISTS (SELECT 1 FROM podcast_episodes pe WHERE pe.song_id = {song_id})")
 }
 
 // shortcut: a user controlling a feed can point new-feed-url at another show's URL and have their Episodes merged into it; acceptable for trusted users, restrict merges to matching guids if untrusted users get access
@@ -732,6 +829,7 @@ mod tests {
     use super::*;
     use crate::podcasts::parse_feed;
     use sea_orm::ActiveValue;
+    use std::time::Duration;
 
     async fn setup_database() -> Database {
         let database = Database::new_sqlite_in_memory()
@@ -772,6 +870,101 @@ mod tests {
 
     fn feed(xml: &str) -> Feed {
         parse_feed(xml).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wanted_rows_decide_which_podcast_songs_their_user_sees() {
+        let database = setup_database().await;
+        entity::songs::ActiveModel {
+            id: ActiveValue::Set("song-2".to_string()),
+            title: ActiveValue::Set("Music".to_string()),
+            artist_id: ActiveValue::Set("artist-1".to_string()),
+            file_path: ActiveValue::Set("/tmp/song-2.mp3".to_string()),
+            file_size: ActiveValue::Set(0),
+            file_format: ActiveValue::Set("mp3".to_string()),
+            ..Default::default()
+        }
+        .insert(database.conn())
+        .await
+        .expect("insert song");
+        let parsed = feed(
+            r#"<rss><channel><title>Show</title>
+            <item><title>One</title><guid>g1</guid><enclosure url="https://x/1.mp3"/></item>
+            </channel></rss>"#,
+        );
+        let stored = upsert_feed_metadata(&database, "https://x/feed", &parsed)
+            .await
+            .unwrap();
+        upsert_episodes(&database, stored.id, &parsed.episodes)
+            .await
+            .unwrap();
+        let episode = list_episodes(&database, stored.id).await.unwrap().remove(0);
+        set_episode_song(&database, episode.id, Some("song-1"))
+            .await
+            .unwrap();
+
+        assert!(is_podcast_song(&database, "song-1").await.unwrap());
+        assert!(!is_podcast_song(&database, "song-2").await.unwrap());
+        // Podcast songs are hidden until someone Wants their Episode; other songs always show.
+        assert!(!podcast_song_visible_to(&database, 1, "song-1")
+            .await
+            .unwrap());
+        assert!(podcast_song_visible_to(&database, 1, "song-2")
+            .await
+            .unwrap());
+
+        replace_wanted(&database, stored.id, &[(1, episode.id)])
+            .await
+            .unwrap();
+        assert!(podcast_song_visible_to(&database, 1, "song-1")
+            .await
+            .unwrap());
+        assert!(!podcast_song_visible_to(&database, 2, "song-1")
+            .await
+            .unwrap());
+
+        // Replacing a Feed's rows drops the ones no longer Wanted.
+        replace_wanted(&database, stored.id, &[]).await.unwrap();
+        assert!(!podcast_song_visible_to(&database, 1, "song-1")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn wanted_rows_are_written_while_a_download_holds_the_feed_lock() {
+        let database = setup_database().await;
+        let parsed = feed(
+            r#"<rss><channel><title>Show</title>
+            <item><title>One</title><guid>g1</guid><enclosure url="https://x/1.mp3"/></item>
+            </channel></rss>"#,
+        );
+        let stored = upsert_feed_metadata(&database, "https://x/feed", &parsed)
+            .await
+            .unwrap();
+        upsert_episodes(&database, stored.id, &parsed.episodes)
+            .await
+            .unwrap();
+        let episode = list_episodes(&database, stored.id).await.unwrap().remove(0);
+        set_episode_song(&database, episode.id, Some("song-1"))
+            .await
+            .unwrap();
+        create_subscription(&database, 1, stored.id, "archive", None, None, &[])
+            .await
+            .unwrap();
+
+        // A reconcile holding the feed lock (a slow download) must not hold up a request.
+        let _held = crate::podcasts::lock_feed(stored.id).await;
+        let wanted = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::podcasts::refresh_wanted(&database, stored.id),
+        )
+        .await
+        .expect("refresh_wanted waits for the feed lock")
+        .unwrap();
+        assert!(wanted.contains(&(1, episode.id)));
+        assert!(podcast_song_visible_to(&database, 1, "song-1")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

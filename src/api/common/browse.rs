@@ -144,6 +144,12 @@ pub async fn get_song_logic(
     user_id: i64,
     song_id: &str,
 ) -> crate::error::Result<SongResponse> {
+    if !crate::db::repo::podcasts::podcast_song_visible_to(database, user_id, song_id).await? {
+        return Err(crate::error::Error::NotFound(format!(
+            "Song {} not found",
+            song_id
+        )));
+    }
     let song_with_folder = crate::db::repo::browse::get_song_by_id_with_folder(database, song_id)
         .await?
         .ok_or_else(|| crate::error::Error::NotFound(format!("Song {} not found", song_id)))?;

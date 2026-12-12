@@ -21,6 +21,7 @@ pub mod playlist_shares;
 pub mod playlist_songs;
 pub mod playlists;
 pub mod podcast_episode_user_states;
+pub mod podcast_episode_wanted;
 pub mod podcast_episodes;
 pub mod podcast_feeds;
 pub mod podcast_subscription_labels;

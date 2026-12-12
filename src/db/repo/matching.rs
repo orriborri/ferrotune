@@ -66,6 +66,9 @@ pub async fn fetch_song_match_entries<T: FromQueryResult>(
         .join(JoinType::InnerJoin, entity::songs::Relation::Artists.def())
         .join(JoinType::LeftJoin, entity::songs::Relation::Albums.def())
         .filter(entity::songs::Column::MusicFolderId.in_subquery(folder_subq))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ))
         .order_by(
             case_insensitive_order(
                 backend,
@@ -121,6 +124,9 @@ pub async fn fetch_album_match_entries<T: FromQueryResult>(
         .join(JoinType::InnerJoin, entity::albums::Relation::Artists.def())
         .join(JoinType::InnerJoin, entity::albums::Relation::Songs.def())
         .filter(entity::songs::Column::MusicFolderId.in_subquery(folder_subq))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ))
         .distinct()
         .into_model::<T>()
         .all(database.conn())
@@ -145,6 +151,9 @@ pub async fn fetch_artist_match_entries<T: FromQueryResult>(
         .column(entity::artists::Column::Name)
         .join(JoinType::InnerJoin, entity::artists::Relation::Songs.def())
         .filter(entity::songs::Column::MusicFolderId.in_subquery(folder_subq))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ))
         .distinct()
         .into_model::<T>()
         .all(database.conn())

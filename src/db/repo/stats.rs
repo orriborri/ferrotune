@@ -62,6 +62,9 @@ pub async fn get_user_library_stats(database: &Database, user_id: i64) -> Result
     let total_plays = entity::scrobbles::Entity::find()
         .filter(entity::scrobbles::Column::UserId.eq(user_id))
         .filter(entity::scrobbles::Column::Submission.eq(true))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("scrobbles.song_id"),
+        ))
         .count(database.conn())
         .await? as i64;
 
@@ -80,6 +83,9 @@ pub async fn get_user_library_stats(database: &Database, user_id: i64) -> Result
 
     let song_count = entity::songs::Entity::find()
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.clone()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .count(database.conn())
         .await? as i64;
 
@@ -91,6 +97,9 @@ pub async fn get_user_library_stats(database: &Database, user_id: i64) -> Result
         )
         .filter(entity::songs::Column::AlbumId.is_not_null())
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.clone()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .into_model::<CountRow>()
         .one(database.conn())
         .await?
@@ -104,6 +113,9 @@ pub async fn get_user_library_stats(database: &Database, user_id: i64) -> Result
             "count",
         )
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.clone()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .into_model::<CountRow>()
         .one(database.conn())
         .await?
@@ -118,6 +130,9 @@ pub async fn get_user_library_stats(database: &Database, user_id: i64) -> Result
         )
         .filter(entity::songs::Column::Genre.is_not_null())
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.clone()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .into_model::<CountRow>()
         .one(database.conn())
         .await?
@@ -139,6 +154,9 @@ pub async fn get_user_library_stats(database: &Database, user_id: i64) -> Result
             "total_size",
         )
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .into_model::<SumRow>()
         .one(database.conn())
         .await?

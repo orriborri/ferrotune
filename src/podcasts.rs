@@ -454,7 +454,7 @@ fn feed_lock(feed_id: i64) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-async fn lock_feed(feed_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+pub async fn lock_feed(feed_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
     feed_lock(feed_id).lock_owned().await
 }
 
@@ -579,13 +579,12 @@ pub async fn reconcile_feed(
     let episodes = podcasts::list_episodes(database, feed_id)
         .await
         .map_err(|e| e.to_string())?;
-    let subscriptions = podcasts::list_subscriptions_for_feed(database, feed_id)
+    let wanted: HashSet<i64> = refresh_wanted(database, feed_id)
         .await
-        .map_err(|e| e.to_string())?;
-    let states = podcasts::list_user_states_for_feed(database, feed_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let wanted = wanted_episode_ids(&episodes, &subscriptions, &states);
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(_, episode_id)| episode_id)
+        .collect();
 
     let downloads: Vec<&PodcastEpisode> = episodes
         .iter()
@@ -627,6 +626,22 @@ pub async fn reconcile_feed(
         }
     }
     first_error.map_or(Ok(()), Err)
+}
+
+/// Stores which Episodes each subscriber of the Feed Wants, and returns the
+/// (user id, episode id) pairs. Takes no feed lock, so requests can call it
+/// and see their own change at once, even while a download holds the lock.
+pub async fn refresh_wanted(
+    database: &Database,
+    feed_id: i64,
+) -> crate::error::Result<HashSet<(i64, i64)>> {
+    let episodes = podcasts::list_episodes(database, feed_id).await?;
+    let subscriptions = podcasts::list_subscriptions_for_feed(database, feed_id).await?;
+    let states = podcasts::list_user_states_for_feed(database, feed_id).await?;
+    let wanted = wanted_by_user(&episodes, &subscriptions, &states);
+    let pairs: Vec<(i64, i64)> = wanted.iter().copied().collect();
+    podcasts::replace_wanted(database, feed_id, &pairs).await?;
+    Ok(wanted)
 }
 
 /// Downloads one Episode into `<library>/<show>/<date> <title>.<ext>`, tags it
@@ -674,6 +689,7 @@ async fn download_episode(
         .ok_or_else(|| format!("Unsupported audio for {}", episode.audio_url))?;
 
     let (path, partial, mut file) = create_unused_file(&show_dir, &stem, ext).await?;
+    let mut indexed = false;
     let result = async {
         while let Some(chunk) = response
             .chunk()
@@ -717,6 +733,7 @@ async fn download_episode(
         scan_specific_files(database, folder.id, vec![path.clone()])
             .await
             .map_err(|e| format!("Failed to index episode: {e}"))?;
+        indexed = true;
         let relative = path
             .strip_prefix(&folder.path)
             .unwrap_or(&path)
@@ -732,9 +749,19 @@ async fn download_episode(
     }
     .await;
     if result.is_err() {
-        // shortcut: a failure after indexing leaves that Song row until a full scan drops it as missing; delete the Song here instead, if that ever shows up
         let _ = tokio::fs::remove_file(&partial).await;
-        let _ = tokio::fs::remove_file(&path).await;
+        if let Err(error) = tokio::fs::remove_file(&path).await {
+            if indexed {
+                tracing::warn!(
+                    "Failed to remove {} after a failed download: {error}",
+                    path.display()
+                );
+            }
+        }
+        if indexed {
+            // Rescanning the now-missing file drops the Song row, so no Episode-less Song stays visible.
+            let _ = scan_specific_files(database, folder.id, vec![path.clone()]).await;
+        }
     }
     result
 }
@@ -918,16 +945,28 @@ fn retained_episode_ids(
         .collect()
 }
 
-/// The Episodes some subscriber Wants kept (GLOSSARY.md "Wanted"). For each
-/// Subscription, Paused ones included: an Episode is Wanted unless Discarded,
-/// and it is within the Retention, Started or fetched by that user. A paused
-/// Subscription's Retention only sees Episodes first seen before it was paused,
-/// so it keeps its old ones and wants nothing newer.
+/// The Episodes some subscriber Wants kept (GLOSSARY.md "Wanted").
 pub fn wanted_episode_ids(
     episodes: &[PodcastEpisode],
     subscriptions: &[PodcastSubscription],
     states: &[EpisodeUserState],
 ) -> HashSet<i64> {
+    wanted_by_user(episodes, subscriptions, states)
+        .into_iter()
+        .map(|(_, episode_id)| episode_id)
+        .collect()
+}
+
+/// The (user id, episode id) pairs that are Wanted (GLOSSARY.md "Wanted"). For
+/// each Subscription, Paused ones included: an Episode is Wanted unless Discarded,
+/// and it is within the Retention, Started or fetched by that user. A paused
+/// Subscription's Retention only sees Episodes first seen before it was paused,
+/// so it keeps its old ones and wants nothing newer.
+pub fn wanted_by_user(
+    episodes: &[PodcastEpisode],
+    subscriptions: &[PodcastSubscription],
+    states: &[EpisodeUserState],
+) -> HashSet<(i64, i64)> {
     let state_by_key: HashMap<(i64, i64), &EpisodeUserState> = states
         .iter()
         .map(|state| ((state.user_id, state.episode_id), state))
@@ -956,7 +995,7 @@ pub fn wanted_episode_ids(
             let fetched = state.is_some_and(|s| s.fetched);
             let kept = retained.contains(&episode.id);
             if kept || started || fetched {
-                wanted.insert(episode.id);
+                wanted.insert((subscription.user_id, episode.id));
             }
         }
     }

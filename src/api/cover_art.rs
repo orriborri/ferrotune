@@ -75,7 +75,7 @@ impl CoverArtParams {
 }
 
 pub async fn get_cover_art(
-    _user: FerrotuneAuthenticatedUser,
+    user: FerrotuneAuthenticatedUser,
     State(state): State<Arc<AppState>>,
     Query(params): Query<CoverArtParams>,
 ) -> Result<Response> {
@@ -97,7 +97,7 @@ pub async fn get_cover_art(
         get_album_cover_with_thumbnails(&state, &params.id, requested_size).await?
     } else if params.id.starts_with("so-") {
         // Song - get album ID and use its thumbnail if available
-        get_song_cover_with_thumbnails(&state, &params.id, requested_size).await?
+        get_song_cover_with_thumbnails(&state, user.user_id, &params.id, requested_size).await?
     } else if params.id.starts_with("ar-") {
         // Artist - use first album's thumbnail
         get_artist_cover_with_thumbnails(&state, &params.id, requested_size).await?
@@ -117,7 +117,7 @@ pub async fn get_cover_art(
         {
             data
         } else if let Ok(data) =
-            get_song_cover_with_thumbnails(&state, &params.id, requested_size).await
+            get_song_cover_with_thumbnails(&state, user.user_id, &params.id, requested_size).await
         {
             data
         } else {
@@ -183,9 +183,15 @@ async fn get_album_cover_with_thumbnails(
 /// Get song cover art, prioritizing song's own cover art when available
 async fn get_song_cover_with_thumbnails(
     state: &AppState,
+    user_id: i64,
     song_id: &str,
     size: ThumbnailSize,
 ) -> Result<Vec<u8>> {
+    if !crate::db::repo::podcasts::podcast_song_visible_to(&state.database, user_id, song_id)
+        .await?
+    {
+        return Err(Error::NotFound(format!("Song {} not found", song_id)));
+    }
     let song = crate::db::repo::browse::get_song_by_id(&state.database, song_id)
         .await?
         .ok_or_else(|| Error::NotFound(format!("Song {} not found", song_id)))?;

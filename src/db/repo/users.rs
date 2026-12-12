@@ -646,6 +646,9 @@ pub async fn user_has_song_access(
         .column(entity::songs::Column::Id)
         .filter(entity::songs::Column::Id.eq(song_id))
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ))
         .into_tuple::<String>()
         .one(database.conn())
         .await?

@@ -30,6 +30,13 @@ pub async fn get_waveform(
     State(state): State<Arc<AppState>>,
     Path(song_id): Path<String>,
 ) -> FerrotuneApiResult<Json<WaveformResponse>> {
+    // Hidden podcast songs read as missing, not forbidden.
+    if !crate::db::repo::podcasts::podcast_song_visible_to(&state.database, user.user_id, &song_id)
+        .await?
+    {
+        return Err(Error::NotFound(format!("Song {} not found", song_id)).into());
+    }
+
     // Check user has access
     if !crate::api::users::user_has_song_access(&state.database, user.user_id, &song_id).await? {
         return Err(Error::Forbidden(format!("You do not have access to song {}", song_id)).into());

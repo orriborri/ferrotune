@@ -43,6 +43,9 @@ pub async fn list_hash_candidates(database: &Database) -> Result<Vec<DuplicateCa
             entity::songs::Relation::MusicFolders.def(),
         )
         .filter(entity::songs::Column::FullFileHash.is_not_null())
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .order_by(entity::songs::Column::FullFileHash, Order::Asc)
         .order_by(entity::songs::Column::FilePath, Order::Asc)
         .into_model::<DuplicateCandidateRow>()

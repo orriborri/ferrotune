@@ -59,6 +59,17 @@ pub async fn stream(
         .await?
         .ok_or_else(|| Error::NotFound(format!("Song {} not found", params.id)))?;
 
+    // Hidden podcast songs read as missing, not forbidden, so they are not revealed.
+    if !crate::db::repo::podcasts::podcast_song_visible_to(
+        &state.database,
+        user.user_id,
+        &params.id,
+    )
+    .await?
+    {
+        return Err(Error::NotFound(format!("Song {} not found", params.id)));
+    }
+
     // Check if user has access to this song's library
     if !user_has_song_access(&state.database, user.user_id, &params.id).await? {
         return Err(Error::Forbidden(format!(

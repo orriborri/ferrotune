@@ -712,7 +712,8 @@ async fn count_matching_songs(
 ) -> FerrotuneApiResult<i64> {
     let dialect = smart_playlist_sql_dialect(database);
 
-    let (where_clause, where_args) = build_where_clause(rules, user_id)?;
+    let podcast_folder = crate::api::server_config::podcast_library_folder(database).await;
+    let (where_clause, where_args) = build_where_clause(rules, user_id, podcast_folder)?;
 
     // Always filter by enabled music folders and user library access
     let enabled_filter = match dialect {
@@ -998,7 +999,8 @@ pub async fn materialize_smart_playlist_songs(
 ) -> FerrotuneApiResult<Vec<crate::db::models::Song>> {
     let dialect = smart_playlist_sql_dialect(database);
 
-    let (where_clause, where_args) = build_where_clause(rules, user_id)?;
+    let podcast_folder = crate::api::server_config::podcast_library_folder(database).await;
+    let (where_clause, where_args) = build_where_clause(rules, user_id, podcast_folder)?;
 
     let safe_max_songs = max_songs.filter(|value| *value > 0);
     let safe_offset = offset.map(|value| value.max(0));
@@ -1078,7 +1080,8 @@ async fn count_matching_songs_filtered(
 ) -> FerrotuneApiResult<i64> {
     let dialect = smart_playlist_sql_dialect(database);
 
-    let (where_clause, mut where_args) = build_where_clause(rules, user_id)?;
+    let podcast_folder = crate::api::server_config::podcast_library_folder(database).await;
+    let (where_clause, mut where_args) = build_where_clause(rules, user_id, podcast_folder)?;
 
     let (filter_clause, mut filter_args) = build_filter_clause(filter);
 
@@ -1142,7 +1145,8 @@ async fn sum_matching_songs_duration_filtered(
 ) -> FerrotuneApiResult<i64> {
     let dialect = smart_playlist_sql_dialect(database);
 
-    let (where_clause, mut where_args) = build_where_clause(rules, user_id)?;
+    let podcast_folder = crate::api::server_config::podcast_library_folder(database).await;
+    let (where_clause, mut where_args) = build_where_clause(rules, user_id, podcast_folder)?;
 
     let (filter_clause, mut filter_args) = build_filter_clause(filter);
 
@@ -1341,7 +1345,8 @@ async fn materialize_smart_playlist_songs_filtered(
 ) -> FerrotuneApiResult<Vec<crate::db::models::Song>> {
     let dialect = smart_playlist_sql_dialect(database);
 
-    let (where_clause, mut where_args) = build_where_clause(rules, user_id)?;
+    let podcast_folder = crate::api::server_config::podcast_library_folder(database).await;
+    let (where_clause, mut where_args) = build_where_clause(rules, user_id, podcast_folder)?;
 
     let (filter_clause, mut filter_args) = build_filter_clause(filter);
 
@@ -1509,10 +1514,21 @@ fn build_filter_clause(filter: Option<&str>) -> (String, Vec<SqlArg>) {
 fn build_where_clause(
     rules: &SmartPlaylistRulesApi,
     user_id: i64,
+    podcast_folder: Option<i64>,
 ) -> FerrotuneApiResult<(String, Vec<SqlArg>)> {
-    if rules.conditions.is_empty() {
-        return Ok((String::new(), vec![]));
-    }
+    // Podcast Library songs stay out unless a rule names the Podcast Library, and
+    // then only the ones the user Wants. The gate is always returned.
+    let names_podcast_library = podcast_folder.is_some_and(|folder_id| {
+        rules
+            .conditions
+            .iter()
+            .any(|cond| names_music_folder(cond, folder_id))
+    });
+    let gate = if names_podcast_library {
+        crate::db::repo::podcasts::podcast_song_visible_sql("s.id", user_id)
+    } else {
+        crate::db::repo::podcasts::not_podcast_song_sql("s.id")
+    };
 
     let mut conditions: Vec<String> = Vec::new();
     let mut args: Vec<SqlArg> = Vec::new();
@@ -1525,12 +1541,23 @@ fn build_where_clause(
     }
 
     if conditions.is_empty() {
-        return Ok((String::new(), vec![]));
+        return Ok((gate, vec![]));
     }
 
     // Parenthesized: callers AND this with library access and the text filter
     let joiner = if rules.logic == "or" { " OR " } else { " AND " };
-    Ok((format!("({})", conditions.join(joiner)), args))
+    Ok((format!("({}) AND {gate}", conditions.join(joiner)), args))
+}
+
+/// Whether a condition picks the music folder `folder_id` (`musicFolder` or `library`, `eq`).
+fn names_music_folder(cond: &SmartPlaylistConditionApi, folder_id: i64) -> bool {
+    matches!(cond.field.as_str(), "musicFolder" | "library")
+        && cond.operator == "eq"
+        && (cond
+            .value
+            .as_i64()
+            .or_else(|| cond.value.as_str()?.parse().ok())
+            == Some(folder_id))
 }
 
 /// Build a single SQL condition from a filter condition

@@ -129,6 +129,9 @@ pub async fn get_playlist_songs(
             entity::songs::Relation::PlaylistSongs.def(),
         )
         .filter(PS::PlaylistId.eq(playlist_id))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ))
         .order_by(PS::Position, sea_orm::Order::Asc)
         .into_model::<crate::db::models::Song>()
         .all(database.conn())
@@ -181,6 +184,9 @@ pub async fn get_playlist_songs_with_positions(
         .column_as(PS::EntryId, "playlist_entry_id")
         .filter(PS::PlaylistId.eq(playlist_id))
         .filter(entity::songs::Column::Id.is_not_null())
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ))
         .order_by(PS::Position, sea_orm::Order::Asc)
         .into_model::<PlaylistSongRow>()
         .all(database.conn())
@@ -2457,7 +2463,10 @@ fn directory_song_query(
         )
         .filter(entity::music_folders::Column::Enabled.eq(true))
         .filter(entity::user_library_access::Column::UserId.eq(user_id))
-        .filter(Song::MarkedForDeletionAt.is_null());
+        .filter(Song::MarkedForDeletionAt.is_null())
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ));
 
     if let Some(library_id) = library_id {
         query = query.filter(Song::MusicFolderId.eq(library_id));

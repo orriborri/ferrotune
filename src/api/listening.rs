@@ -518,6 +518,9 @@ pub async fn get_period_review(
             .filter(entity::listening_sessions::Column::UserId.eq(user.user_id))
             .filter(entity::music_folders::Column::Enabled.eq(true))
             .filter(entity::user_library_access::Column::UserId.eq(user.user_id))
+            .filter(sea_orm::sea_query::Expr::cust(
+                crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+            ))
             .filter(entity::listening_sessions::Column::ListenedAt.gte(start_off))
             .filter(entity::listening_sessions::Column::ListenedAt.lt(end_off))
     };

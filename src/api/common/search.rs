@@ -10,6 +10,7 @@
 //! `models::*` structs via `sea_orm::FromQueryResult`.
 
 use crate::api::common::sort_fields::{AlbumSortField, ArtistSortField, SortField};
+use crate::db::repo::podcasts::podcast_song_visible_sql;
 use crate::db::Database;
 use sea_orm::Value;
 use serde::{Deserialize, Serialize};
@@ -356,6 +357,8 @@ async fn search_songs_unified<T: sea_orm::FromQueryResult>(
     sql.push_str(if pg { "mf.enabled" } else { "mf.enabled = 1" });
     sql.push_str(" AND ula.user_id = ");
     push_bind(&mut sql, &mut binds, user_id, pg);
+    sql.push_str(" AND ");
+    sql.push_str(&podcast_song_visible_sql("s.id", user_id));
 
     if let Some(ts) = ts_query {
         if pg {
@@ -461,6 +464,8 @@ async fn count_songs_unified(
     sql.push_str(if pg { "mf.enabled" } else { "mf.enabled = 1" });
     sql.push_str(" AND ula.user_id = ");
     push_bind(&mut sql, &mut binds, user_id, pg);
+    sql.push_str(" AND ");
+    sql.push_str(&podcast_song_visible_sql("s.id", user_id));
 
     if let Some(ts) = ts_query {
         if pg {
@@ -1376,6 +1381,8 @@ pub async fn search_artists(
         });
         sql.push_str(" AND ula_check.user_id = ");
         push_bind(&mut sql, &mut binds, user_id, pg);
+        sql.push_str(" AND ");
+        sql.push_str(&podcast_song_visible_sql("s_check.id", user_id));
         sql.push(')');
 
         // Full-text predicate.
@@ -1568,6 +1575,8 @@ pub async fn search_albums(
         });
         sql.push_str(" AND ula_check.user_id = ");
         push_bind(&mut sql, &mut binds, user_id, pg);
+        sql.push_str(" AND ");
+        sql.push_str(&podcast_song_visible_sql("s_check.id", user_id));
         sql.push(')');
 
         if pg {
@@ -1805,10 +1814,11 @@ async fn fuzzy_supplement_artists(
     };
 
     let pg = is_postgres(database);
+    let visible = podcast_song_visible_sql("s_check.id", user_id);
     let enabled_condition = if pg {
-        "EXISTS (SELECT 1 FROM songs s_check JOIN music_folders mf_check ON s_check.music_folder_id = mf_check.id JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE s_check.artist_id = a.id AND mf_check.enabled AND ula_check.user_id = ?)"
+        format!("EXISTS (SELECT 1 FROM songs s_check JOIN music_folders mf_check ON s_check.music_folder_id = mf_check.id JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE s_check.artist_id = a.id AND mf_check.enabled AND ula_check.user_id = ? AND {visible})")
     } else {
-        "EXISTS (SELECT 1 FROM songs s_check JOIN music_folders mf_check ON s_check.music_folder_id = mf_check.id JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE s_check.artist_id = a.id AND mf_check.enabled = 1 AND ula_check.user_id = ?)"
+        format!("EXISTS (SELECT 1 FROM songs s_check JOIN music_folders mf_check ON s_check.music_folder_id = mf_check.id JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE s_check.artist_id = a.id AND mf_check.enabled = 1 AND ula_check.user_id = ? AND {visible})")
     };
 
     let like_final = if pg {
@@ -1866,10 +1876,11 @@ async fn fuzzy_supplement_albums(
     };
 
     let pg = is_postgres(database);
+    let visible = podcast_song_visible_sql("s_check.id", user_id);
     let enabled_condition = if pg {
-        "EXISTS (SELECT 1 FROM songs s_check JOIN music_folders mf_check ON s_check.music_folder_id = mf_check.id JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE s_check.album_id = a.id AND mf_check.enabled AND ula_check.user_id = ?)"
+        format!("EXISTS (SELECT 1 FROM songs s_check JOIN music_folders mf_check ON s_check.music_folder_id = mf_check.id JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE s_check.album_id = a.id AND mf_check.enabled AND ula_check.user_id = ? AND {visible})")
     } else {
-        "EXISTS (SELECT 1 FROM songs s_check JOIN music_folders mf_check ON s_check.music_folder_id = mf_check.id JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE s_check.album_id = a.id AND mf_check.enabled = 1 AND ula_check.user_id = ?)"
+        format!("EXISTS (SELECT 1 FROM songs s_check JOIN music_folders mf_check ON s_check.music_folder_id = mf_check.id JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE s_check.album_id = a.id AND mf_check.enabled = 1 AND ula_check.user_id = ? AND {visible})")
     };
     let like_final = if pg {
         sqlite_case_insensitive_sql_to_postgres(&like_clause)
@@ -1915,10 +1926,11 @@ async fn fuzzy_supplement_songs(
         };
 
     let pg = is_postgres(database);
+    let visible = podcast_song_visible_sql("s.id", user_id);
     let enabled_condition = if pg {
-        "EXISTS (SELECT 1 FROM music_folders mf_check JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE mf_check.id = s.music_folder_id AND mf_check.enabled AND ula_check.user_id = ?)"
+        format!("EXISTS (SELECT 1 FROM music_folders mf_check JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE mf_check.id = s.music_folder_id AND mf_check.enabled AND ula_check.user_id = ?) AND {visible}")
     } else {
-        "EXISTS (SELECT 1 FROM music_folders mf_check JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE mf_check.id = s.music_folder_id AND mf_check.enabled = 1 AND ula_check.user_id = ?)"
+        format!("EXISTS (SELECT 1 FROM music_folders mf_check JOIN user_library_access ula_check ON ula_check.music_folder_id = mf_check.id WHERE mf_check.id = s.music_folder_id AND mf_check.enabled = 1 AND ula_check.user_id = ?) AND {visible}")
     };
     let like_final = if pg {
         sqlite_case_insensitive_sql_to_postgres(&like_clause)

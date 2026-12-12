@@ -17,10 +17,21 @@ use std::collections::HashMap;
 use crate::db::entity;
 use crate::db::models::{Album, Artist, Song, SongWithFolder, SongWithLibraryStatus};
 use crate::db::ordering::case_insensitive_order;
+use crate::db::repo::podcasts::podcast_song_visible_sql;
 use crate::db::repo::scrobbles::{self, PlayStatsAggregation, SongPlayStatsRow};
 use crate::db::repo::users;
 use crate::db::Database;
 use crate::error::Result;
+
+/// Hides a Podcast Library song the user does not Want. `None` skips the check (non-user variants).
+fn visible_to(user_id: Option<i64>) -> Condition {
+    match user_id {
+        Some(user_id) => {
+            Condition::all().add(Expr::cust(podcast_song_visible_sql("songs.id", user_id)))
+        }
+        None => Condition::all(),
+    }
+}
 
 fn artist_sort_expr(database: &Database) -> SimpleExpr {
     let sort_expr = Expr::col(entity::artists::Column::SortName)
@@ -43,7 +54,11 @@ async fn enabled_music_folder_ids(database: &Database) -> Result<Vec<i64>> {
         .map_err(Into::into)
 }
 
-async fn visible_artist_ids(database: &Database, folder_ids: &[i64]) -> Result<Vec<String>> {
+async fn visible_artist_ids(
+    database: &Database,
+    folder_ids: &[i64],
+    user_id: Option<i64>,
+) -> Result<Vec<String>> {
     if folder_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -52,6 +67,7 @@ async fn visible_artist_ids(database: &Database, folder_ids: &[i64]) -> Result<V
         .select_only()
         .column(entity::songs::Column::ArtistId)
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
+        .filter(visible_to(user_id))
         .distinct()
         .into_tuple::<String>()
         .all(database.conn())
@@ -63,6 +79,7 @@ async fn visible_album_ids_for_artist(
     database: &Database,
     artist_id: &str,
     folder_ids: &[i64],
+    user_id: Option<i64>,
 ) -> Result<Vec<String>> {
     if folder_ids.is_empty() {
         return Ok(Vec::new());
@@ -72,6 +89,7 @@ async fn visible_album_ids_for_artist(
         .select_only()
         .column(entity::songs::Column::AlbumId)
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
+        .filter(visible_to(user_id))
         .filter(entity::songs::Column::AlbumId.is_not_null())
         .filter(
             entity::songs::Column::ArtistId.eq(artist_id).or(Expr::col((
@@ -288,7 +306,7 @@ fn artist_song_condition(artist_id: &str) -> Condition {
 
 pub async fn get_artists(database: &Database) -> Result<Vec<Artist>> {
     let folder_ids = enabled_music_folder_ids(database).await?;
-    let artist_ids = visible_artist_ids(database, &folder_ids).await?;
+    let artist_ids = visible_artist_ids(database, &folder_ids, None).await?;
 
     if artist_ids.is_empty() {
         return Ok(Vec::new());
@@ -306,7 +324,7 @@ pub async fn get_artists(database: &Database) -> Result<Vec<Artist>> {
 
 pub async fn get_artists_for_user(database: &Database, user_id: i64) -> Result<Vec<Artist>> {
     let folder_ids = users::get_enabled_accessible_music_folder_ids(database, user_id).await?;
-    let artist_ids = visible_artist_ids(database, &folder_ids).await?;
+    let artist_ids = visible_artist_ids(database, &folder_ids, Some(user_id)).await?;
 
     if artist_ids.is_empty() {
         return Ok(Vec::new());
@@ -337,7 +355,7 @@ pub async fn get_artist_by_id(database: &Database, id: &str) -> Result<Option<Ar
 
 pub async fn get_albums_by_artist(database: &Database, artist_id: &str) -> Result<Vec<Album>> {
     let folder_ids = enabled_music_folder_ids(database).await?;
-    let album_ids = visible_album_ids_for_artist(database, artist_id, &folder_ids).await?;
+    let album_ids = visible_album_ids_for_artist(database, artist_id, &folder_ids, None).await?;
 
     if album_ids.is_empty() {
         return Ok(Vec::new());
@@ -373,7 +391,8 @@ pub async fn get_albums_by_artist_for_user(
     user_id: i64,
 ) -> Result<Vec<Album>> {
     let folder_ids = users::get_enabled_accessible_music_folder_ids(database, user_id).await?;
-    let album_ids = visible_album_ids_for_artist(database, artist_id, &folder_ids).await?;
+    let album_ids =
+        visible_album_ids_for_artist(database, artist_id, &folder_ids, Some(user_id)).await?;
 
     if album_ids.is_empty() {
         return Ok(Vec::new());
@@ -495,6 +514,7 @@ pub async fn get_songs_by_albums_for_user(
             .filter(entity::songs::Column::MarkedForDeletionAt.is_null())
             .filter(entity::songs::Column::AlbumId.is_in(chunk.iter().cloned()))
             .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
+            .filter(visible_to(Some(user_id)))
             .order_by_asc(entity::songs::Column::DiscNumber)
             .order_by_asc(entity::songs::Column::TrackNumber)
             .order_by(
@@ -814,6 +834,7 @@ async fn page_collection_songs(
     let mut query = song_select(database)
         .filter(entity::songs::Column::MarkedForDeletionAt.is_null())
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids))
+        .filter(visible_to(Some(user_id)))
         .filter(collection_condition);
     if let Some(filter_condition) = collection_song_filter(filter) {
         query = query.filter(filter_condition);
@@ -904,7 +925,8 @@ pub async fn page_albums_by_artist_for_user(
     limit: u64,
 ) -> Result<ArtistAlbumPage> {
     let folder_ids = users::get_enabled_accessible_music_folder_ids(database, user_id).await?;
-    let album_ids = visible_album_ids_for_artist(database, artist_id, &folder_ids).await?;
+    let album_ids =
+        visible_album_ids_for_artist(database, artist_id, &folder_ids, Some(user_id)).await?;
     if album_ids.is_empty() {
         return Ok(ArtistAlbumPage {
             albums: Vec::new(),
@@ -969,6 +991,7 @@ async fn songs_by_ids_chunk(
         .filter(entity::songs::Column::MarkedForDeletionAt.is_null())
         .filter(entity::songs::Column::Id.is_in(ids.iter().cloned()))
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
+        .filter(visible_to(Some(user_id)))
         .into_model::<Song>()
         .all(database.conn())
         .await?;
@@ -1090,6 +1113,7 @@ pub async fn list_genres_for_user(database: &Database, user_id: i64) -> Result<V
         .filter(entity::songs::Column::Genre.is_not_null())
         .filter(entity::music_folders::Column::Enabled.eq(true))
         .filter(entity::user_library_access::Column::UserId.eq(user_id))
+        .filter(visible_to(Some(user_id)))
         .group_by(entity::songs::Column::Genre)
         .order_by(
             case_insensitive_order(backend, entity::songs::Column::Genre),
@@ -1122,7 +1146,8 @@ pub async fn list_visible_file_paths(
             entity::music_folders::Relation::UserLibraryAccess.def(),
         )
         .filter(entity::music_folders::Column::Enabled.eq(true))
-        .filter(entity::user_library_access::Column::UserId.eq(user_id));
+        .filter(entity::user_library_access::Column::UserId.eq(user_id))
+        .filter(visible_to(Some(user_id)));
 
     if let Some(fid) = folder_id {
         q = q.filter(entity::music_folders::Column::Id.eq(fid));
@@ -1343,6 +1368,7 @@ fn directory_filter_condition(filter: &str, columns: &[SimpleExpr]) -> Condition
 /// Total file size of every song under `prefix` (subfolders included).
 pub async fn directory_total_size(
     database: &Database,
+    user_id: i64,
     folder_id: i64,
     prefix: &str,
 ) -> Result<i64> {
@@ -1359,7 +1385,8 @@ pub async fn directory_total_size(
             "total_size",
         )
         .filter(Song::MusicFolderId.eq(folder_id))
-        .filter(Song::MarkedForDeletionAt.is_null());
+        .filter(Song::MarkedForDeletionAt.is_null())
+        .filter(visible_to(Some(user_id)));
     if !prefix.is_empty() {
         query = query.filter(Song::FilePath.starts_with(prefix));
     }
@@ -1372,6 +1399,7 @@ pub async fn directory_total_size(
 
 pub async fn page_directory_folders(
     database: &Database,
+    user_id: i64,
     folder_id: i64,
     prefix: &str,
     options: DirectoryPageOptions<'_>,
@@ -1389,6 +1417,7 @@ pub async fn page_directory_folders(
         .column_as(total_size.clone(), "total_size")
         .filter(Song::MusicFolderId.eq(folder_id))
         .filter(Song::MarkedForDeletionAt.is_null())
+        .filter(visible_to(Some(user_id)))
         .filter(path_has_child_separator_expr(database, prefix).gt(0))
         .group_by(Expr::cust("1"))
         .group_by(Expr::cust("2"));
@@ -1427,6 +1456,7 @@ pub async fn page_directory_folders(
 
 pub async fn page_directory_songs(
     database: &Database,
+    user_id: i64,
     folder_id: i64,
     prefix: &str,
     options: DirectoryPageOptions<'_>,
@@ -1456,6 +1486,7 @@ pub async fn page_directory_songs(
         .join(JoinType::LeftJoin, entity::songs::Relation::Albums.def())
         .filter(Song::MusicFolderId.eq(folder_id))
         .filter(Song::MarkedForDeletionAt.is_null())
+        .filter(visible_to(Some(user_id)))
         .filter(path_has_child_separator_expr(database, prefix).eq(0));
 
     if !prefix.is_empty() {
@@ -1606,6 +1637,7 @@ pub async fn list_user_songs_by_path_prefix(
         .filter(entity::music_folders::Column::Enabled.eq(true))
         .filter(entity::user_library_access::Column::UserId.eq(user_id))
         .filter(entity::songs::Column::MarkedForDeletionAt.is_null())
+        .filter(visible_to(Some(user_id)))
         .order_by_asc(entity::songs::Column::FilePath);
 
     if !prefix.is_empty() {
@@ -1704,6 +1736,7 @@ mod tests {
         let folder_page = page_directory_folders(
             &database,
             1,
+            1,
             "",
             DirectoryPageOptions {
                 filter: None,
@@ -1722,6 +1755,7 @@ mod tests {
 
         let song_page = page_directory_songs(
             &database,
+            1,
             1,
             "",
             DirectoryPageOptions {

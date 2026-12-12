@@ -256,6 +256,8 @@ pub async fn create_subscription(
         &clean_labels(request.labels.unwrap_or_default()),
     )
     .await?;
+    // Wanted rows first, so the caller can stream its Song at once; the download follows.
+    crate::podcasts::refresh_wanted(database, feed.id).await?;
     crate::podcasts::spawn_reconcile(database.clone(), feed.id);
 
     Ok((
@@ -295,6 +297,7 @@ pub async fn update_subscription(
         labels.as_deref(),
     )
     .await?;
+    crate::podcasts::refresh_wanted(database, current.feed_id).await?;
     crate::podcasts::spawn_reconcile(database.clone(), current.feed_id);
     let updated = find_own_subscription(database, &user, id).await?;
     Ok(Json(describe(database, updated).await?))
@@ -535,6 +538,7 @@ pub async fn fetch_episode(
         },
     )
     .await?;
+    crate::podcasts::refresh_wanted(database, episode.feed_id).await?;
     if episode.song_id.is_some() {
         // A copy exists, so there is nothing to wait for.
         crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
@@ -579,6 +583,7 @@ pub async fn discard_episode(
         },
     )
     .await?;
+    crate::podcasts::refresh_wanted(database, episode.feed_id).await?;
     crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -617,6 +622,7 @@ pub async fn save_progress(
     .await?;
     if played.is_some() {
         // A played Episode is no longer Started, so its file may now be unwanted.
+        crate::podcasts::refresh_wanted(database, episode.feed_id).await?;
         crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
     }
     Ok(Json(
@@ -645,6 +651,7 @@ pub async fn set_played(
     )
     .await?;
     // Marking changes what the Episode's subscribers Want, so the file may go or come.
+    crate::podcasts::refresh_wanted(database, episode.feed_id).await?;
     crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
     Ok(Json(
         episode_view(database, &subscription, episode.id).await?,

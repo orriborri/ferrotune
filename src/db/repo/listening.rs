@@ -44,7 +44,10 @@ fn listening_sessions_for_period(
     start: Option<DateTime<Utc>>,
 ) -> sea_orm::Select<entity::listening_sessions::Entity> {
     let mut query = entity::listening_sessions::Entity::find()
-        .filter(entity::listening_sessions::Column::UserId.eq(user_id));
+        .filter(entity::listening_sessions::Column::UserId.eq(user_id))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("listening_sessions.song_id"),
+        ));
 
     if let Some(start) = start {
         query =
@@ -60,7 +63,10 @@ fn scrobbles_for_period(
 ) -> sea_orm::Select<entity::scrobbles::Entity> {
     let mut query = entity::scrobbles::Entity::find()
         .filter(entity::scrobbles::Column::UserId.eq(user_id))
-        .filter(entity::scrobbles::Column::Submission.eq(true));
+        .filter(entity::scrobbles::Column::Submission.eq(true))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("scrobbles.song_id"),
+        ));
 
     if let Some(start) = start {
         query = query.filter(entity::scrobbles::Column::PlayedAt.gte(start.fixed_offset()));

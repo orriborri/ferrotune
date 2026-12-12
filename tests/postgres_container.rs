@@ -386,6 +386,10 @@ fn test_postgres_seaorm_entities_round_trip() {
             .count(conn)
             .await
             .unwrap();
+        entity::podcast_episode_wanted::Entity::find()
+            .count(conn)
+            .await
+            .unwrap();
 
         // Round-trip a song row to exercise BIGINT, BOOLEAN, TIMESTAMPTZ,
         // DOUBLE and optional columns all together.
@@ -565,6 +569,36 @@ fn test_postgres_seaorm_entities_round_trip() {
                 .await
                 .unwrap()
                 .is_none()
+        );
+
+        // Wanted rows and the song visibility predicate (a query with a NOT EXISTS and an EXISTS join).
+        podcasts::replace_wanted(&database, feed.id, &[(subscriber.id, episode.id)])
+            .await
+            .unwrap();
+        assert_eq!(
+            entity::podcast_episode_wanted::Entity::find()
+                .count(conn)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            podcasts::podcast_song_visible_to(&database, subscriber.id, "song-pg")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !podcasts::podcast_song_visible_to(&database, subscriber.id + 1000, "song-pg")
+                .await
+                .unwrap()
+        );
+        podcasts::replace_wanted(&database, feed.id, &[])
+            .await
+            .unwrap();
+        assert!(
+            !podcasts::podcast_song_visible_to(&database, subscriber.id, "song-pg")
+                .await
+                .unwrap()
         );
 
         // Per-user state: a write sets only the fields it names, so a progress

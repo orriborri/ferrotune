@@ -2013,7 +2013,12 @@ pub async fn add_to_queue(
 
     // Up next is a snapshot of the songs as they are now.
     let song_ids: Vec<String> = if !request.song_ids.is_empty() {
-        request.song_ids
+        // Only songs the caller can see; hidden Podcast Library songs are skipped.
+        repo::browse::get_songs_by_ids_for_user(&state.database, &request.song_ids, user.user_id)
+            .await?
+            .into_iter()
+            .map(|song| song.id)
+            .collect()
     } else if !request.sources.is_empty() {
         materialize_queue_source_ids(&state.database, user.user_id, &request.sources).await?
     } else if let (Some(source_type), Some(source_id)) = (request.source_type, request.source_id) {

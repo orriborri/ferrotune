@@ -42,6 +42,7 @@ fn album_select() -> sea_orm::Select<entity::albums::Entity> {
 
 async fn visible_album_ids_for_folder_ids(
     database: &Database,
+    user_id: i64,
     folder_ids: &[i64],
 ) -> Result<Vec<String>> {
     if folder_ids.is_empty() {
@@ -52,6 +53,9 @@ async fn visible_album_ids_for_folder_ids(
         .select_only()
         .column(entity::songs::Column::AlbumId)
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ))
         .filter(entity::songs::Column::AlbumId.is_not_null())
         .distinct()
         .into_tuple::<Option<String>>()
@@ -71,12 +75,15 @@ async fn visible_song_id_query(
         .select_only()
         .column(entity::songs::Column::Id)
         .filter(entity::songs::Column::MarkedForDeletionAt.is_null())
-        .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied())))
+        .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        )))
 }
 
 pub async fn visible_album_ids_for_user(database: &Database, user_id: i64) -> Result<Vec<String>> {
     let folder_ids = users::get_enabled_accessible_music_folder_ids(database, user_id).await?;
-    visible_album_ids_for_folder_ids(database, &folder_ids).await
+    visible_album_ids_for_folder_ids(database, user_id, &folder_ids).await
 }
 
 pub async fn fetch_albums_by_ids_in_order(
@@ -347,7 +354,13 @@ pub async fn visible_song_ids_for_user(
     from_year: Option<i32>,
     to_year: Option<i32>,
 ) -> Result<Vec<String>> {
-    let mut query = visible_song_id_query(database, user_id).await?;
+    // Random songs are music-wide: Podcast Library songs never come up.
+    let mut query =
+        visible_song_id_query(database, user_id)
+            .await?
+            .filter(sea_orm::sea_query::Expr::cust(
+                crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+            ));
 
     if let Some(genre) = genre {
         query = query.filter(entity::songs::Column::Genre.eq(genre));
@@ -468,6 +481,9 @@ pub async fn list_frequent_album_ids(
         )
         .filter(entity::scrobbles::Column::UserId.eq(user_id))
         .filter(entity::songs::Column::AlbumId.is_not_null())
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .group_by(entity::songs::Column::AlbumId);
 
     if let Some(since) = since {
@@ -527,6 +543,9 @@ pub async fn list_frequent_song_aggregates(
         .filter(entity::scrobbles::Column::PlayedAt.is_not_null())
         .filter(entity::songs::Column::MarkedForDeletionAt.is_null())
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .group_by(entity::scrobbles::Column::SongId)
         .order_by_desc(Expr::col(Alias::new("play_count")))
         .order_by_desc(Expr::col(Alias::new("last_played")))
@@ -570,7 +589,10 @@ pub async fn count_frequent_songs(
         .filter(entity::scrobbles::Column::Submission.eq(true))
         .filter(entity::scrobbles::Column::PlayedAt.is_not_null())
         .filter(entity::songs::Column::MarkedForDeletionAt.is_null())
-        .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()));
+        .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ));
 
     if let Some(since) = since {
         query = query.filter(entity::scrobbles::Column::PlayedAt.gte(since.fixed_offset()));
@@ -617,6 +639,9 @@ pub async fn list_recent_albums_for_user(
         )
         .filter(entity::scrobbles::Column::UserId.eq(user_id))
         .filter(entity::songs::Column::AlbumId.is_in(visible_ids))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .group_by(entity::songs::Column::AlbumId)
         .into_model::<Row>()
         .all(database.conn())
@@ -661,6 +686,9 @@ pub async fn count_recent_albums_for_user(database: &Database, user_id: i64) -> 
         )
         .filter(entity::scrobbles::Column::UserId.eq(user_id))
         .filter(entity::songs::Column::AlbumId.is_in(visible_ids))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .into_tuple::<i64>()
         .one(database.conn())
         .await?
@@ -722,6 +750,9 @@ fn forgotten_favorite_query(
         .filter(Scrobble::Submission.eq(true))
         .filter(Song::MarkedForDeletionAt.is_null())
         .filter(Song::MusicFolderId.is_in(folder_ids.iter().copied()))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .group_by(Scrobble::SongId)
         .having(
             Expr::col((entity::scrobbles::Entity, Scrobble::PlayCount))

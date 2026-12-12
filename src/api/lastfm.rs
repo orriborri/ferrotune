@@ -262,6 +262,14 @@ pub async fn forward_scrobble(
         return Ok(()); // User hasn't configured Last.fm
     };
 
+    // Podcast Library songs are not music: never sent to Last.fm.
+    if crate::db::repo::podcasts::is_podcast_song(database, song_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+
     // Get song metadata for scrobbling
     let Some((title, artist, album, duration)) =
         get_lastfm_song_metadata(database, song_id).await?
@@ -322,6 +330,14 @@ pub async fn update_now_playing(
     else {
         return Ok(());
     };
+
+    // Podcast Library songs are not music: never sent to Last.fm.
+    if crate::db::repo::podcasts::is_podcast_song(database, song_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
 
     let Some((title, artist, album, duration)) =
         get_lastfm_song_metadata(database, song_id).await?

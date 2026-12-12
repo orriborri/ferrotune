@@ -201,6 +201,9 @@ pub async fn list_most_liked(
 ) -> Result<Vec<SongLikeStats>> {
     Ok(like_stats_select()
         .filter(entity::song_likes::Column::UserId.eq(user_id))
+        .filter(Expr::cust(crate::db::repo::podcasts::not_podcast_song_sql(
+            "song_likes.song_id",
+        )))
         .group_by(entity::song_likes::Column::SongId)
         .order_by_desc(Expr::cust("like_count"))
         .order_by_desc(Expr::cust("last_liked"))
@@ -236,6 +239,9 @@ pub async fn top_liked_between(
 ) -> Result<Vec<SongLikeStats>> {
     Ok(like_stats_select()
         .filter(entity::song_likes::Column::UserId.eq(user_id))
+        .filter(Expr::cust(crate::db::repo::podcasts::not_podcast_song_sql(
+            "song_likes.song_id",
+        )))
         .filter(entity::song_likes::Column::LikedAt.gte(start.fixed_offset()))
         .filter(entity::song_likes::Column::LikedAt.lt(end.fixed_offset()))
         .group_by(entity::song_likes::Column::SongId)

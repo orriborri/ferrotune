@@ -1234,6 +1234,9 @@ fn playlist_queue_select(
         .filter(Entry::SongId.is_not_null())
         .filter(entity::songs::Column::Id.is_not_null())
         .filter(Folder::Enabled.eq(true))
+        .filter(Expr::cust(
+            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+        ))
         .filter(
             Expr::col((entity::playlist_songs::Entity, Entry::SongId)).not_in_subquery(disabled),
         )

@@ -68,3 +68,13 @@ CREATE TABLE IF NOT EXISTS podcast_episode_user_states (
 );
 
 CREATE INDEX IF NOT EXISTS idx_podcast_episode_user_states_episode ON podcast_episode_user_states(episode_id);
+
+-- Episodes each subscriber Wants, materialised by reconcile_feed. A Podcast
+-- Library song is visible to a user only through a row here.
+CREATE TABLE IF NOT EXISTS podcast_episode_wanted (
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    episode_id BIGINT NOT NULL REFERENCES podcast_episodes(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, episode_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_podcast_episode_wanted_episode ON podcast_episode_wanted(episode_id);

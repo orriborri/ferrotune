@@ -50,6 +50,9 @@ pub async fn fetch_seed<C: ConnectionTrait>(
         .filter(S::MarkedForDeletionAt.is_null())
         .filter(entity::music_folders::Column::Enabled.eq(true))
         .filter(entity::user_library_access::Column::UserId.eq(user_id))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .into_model::<BlissSeedRow>()
         .one(conn)
         .await?;
@@ -84,6 +87,9 @@ pub async fn first_analysed_song<C: ConnectionTrait>(
         .filter(S::MarkedForDeletionAt.is_null())
         .filter(entity::music_folders::Column::Enabled.eq(true))
         .filter(entity::user_library_access::Column::UserId.eq(user_id))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .into_tuple::<String>()
         .all(conn)
         .await?
@@ -131,6 +137,9 @@ pub async fn fetch_candidates<C: ConnectionTrait>(
         .filter(S::MarkedForDeletionAt.is_null())
         .filter(entity::music_folders::Column::Enabled.eq(true))
         .filter(entity::user_library_access::Column::UserId.eq(user_id))
+        .filter(sea_orm::sea_query::Expr::cust(
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
+        ))
         .filter(entity::disabled_songs::Column::Id.is_null())
         .into_model::<BlissCandidateRow>()
         .all(conn)
