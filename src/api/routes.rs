@@ -3,9 +3,9 @@
 use super::{
     auth_routes, browse, directory, disabled_songs, discovery, duplicates, filesystem, history,
     history_admin, home, lastfm, listening, lists, match_dictionary, media, music_folders,
-    oidc_routes, playlists, playqueue, preferences, push_devices, queue, recycle_bin, scan,
-    scrobbles, search, server_config, sessions, setup, shuffle_exclude, smart_playlists, songs,
-    starring, stats, tagger, tagger_session, tags, testing, users, waveform,
+    oidc_routes, playlists, playqueue, podcasts, preferences, push_devices, queue, recycle_bin,
+    scan, scrobbles, search, server_config, sessions, setup, shuffle_exclude, smart_playlists,
+    songs, starring, stats, tagger, tagger_session, tags, testing, users, waveform,
 };
 
 use crate::api::AppState;
@@ -128,6 +128,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/music-folders/{id}/stats",
             get(music_folders::get_music_folder_stats),
         )
+        // Podcast subscriptions
+        .route(
+            "/podcasts/feeds",
+            get(podcasts::list_feeds).post(podcasts::create_feed),
+        )
+        .route("/podcasts/feeds/{id}", delete(podcasts::delete_feed))
         // Playlist folder endpoints
         .route("/playlist-folders", get(playlists::get_playlist_folders))
         .route("/playlist-folders", post(playlists::create_playlist_folder))

@@ -28,6 +28,7 @@ pub mod music_folders;
 mod oidc_routes;
 pub mod playlists;
 mod playqueue;
+mod podcasts;
 mod preferences;
 mod push_devices;
 pub mod query;

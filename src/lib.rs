@@ -12,6 +12,7 @@ pub mod db;
 pub mod error;
 pub mod oidc;
 pub mod password;
+pub mod podcasts;
 pub mod push;
 pub mod replaygain;
 pub mod scanner;
@@ -173,7 +174,8 @@ impl ServerRuntime {
         let maintenance_tasks = vec![
             spawn_inactive_owner_cleanup(database.clone(), session_manager.clone()),
             spawn_stale_client_sweep(session_manager),
-            spawn_auth_session_purge(database),
+            spawn_auth_session_purge(database.clone()),
+            podcasts::spawn_poller(database),
         ];
         let router = build_server_router(state.clone(), &config, options.cors);
 

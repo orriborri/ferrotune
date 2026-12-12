@@ -58,6 +58,10 @@ async fn every_entity_counts_cleanly_on_sqlite() {
         .count(&db)
         .await
         .unwrap();
+    entity::podcast_feeds::Entity::find()
+        .count(&db)
+        .await
+        .unwrap();
     entity::play_queue_entries::Entity::find()
         .count(&db)
         .await
