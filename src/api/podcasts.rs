@@ -1,5 +1,5 @@
-//! Podcast subscription endpoints (admin only). Episodes are downloaded by
-//! `crate::podcasts` into the feed's music folder and show up as songs.
+//! Podcast subscription endpoints (admin only), prototype until the Podcast
+//! Library and per-user subscriptions land. Feeds are stored, not downloaded.
 
 use crate::api::auth::FerrotuneAuthenticatedUser as AuthenticatedUser;
 use crate::api::users::require_admin;
@@ -30,8 +30,6 @@ pub struct PodcastFeedsResponse {
 pub struct PodcastFeedInfo {
     #[ts(type = "number")]
     pub id: i64,
-    #[ts(type = "number")]
-    pub music_folder_id: i64,
     pub url: String,
     pub title: Option<String>,
     #[ts(type = "string | null")]
@@ -43,7 +41,6 @@ impl From<PodcastFeed> for PodcastFeedInfo {
     fn from(feed: PodcastFeed) -> Self {
         Self {
             id: feed.id,
-            music_folder_id: feed.music_folder_id,
             url: feed.url,
             title: feed.title,
             last_checked_at: feed.last_checked_at.map(|at| at.with_timezone(&Utc)),
@@ -57,8 +54,6 @@ impl From<PodcastFeed> for PodcastFeedInfo {
 #[ts(export, export_to = "../client/src/lib/api/generated/")]
 pub struct CreatePodcastFeedRequest {
     pub url: String,
-    #[ts(type = "number")]
-    pub music_folder_id: i64,
 }
 
 /// GET /api/podcasts/feeds
@@ -74,7 +69,7 @@ pub async fn list_feeds(
 }
 
 /// POST /api/podcasts/feeds - Subscribe; the feed is fetched once to validate
-/// it, then its newest episodes download in the background.
+/// it, then its episodes are synced in the background.
 pub async fn create_feed(
     user: AuthenticatedUser,
     State(state): State<Arc<AppState>>,
@@ -85,19 +80,9 @@ pub async fn create_feed(
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(Error::InvalidRequest("Feed URL must be http(s)".to_string()).into());
     }
-    if !crate::db::repo::music_folders::exists_by_id(&state.database, request.music_folder_id)
+    if podcasts::find_feed_by_url(&state.database, url)
         .await?
-    {
-        return Err(Error::NotFound(format!(
-            "Music folder {} not found",
-            request.music_folder_id
-        ))
-        .into());
-    }
-    if podcasts::list_feeds(&state.database)
-        .await?
-        .iter()
-        .any(|feed| feed.url == url)
+        .is_some()
     {
         return Err(Error::Conflict(format!("Already subscribed to {url}")).into());
     }
@@ -106,8 +91,7 @@ pub async fn create_feed(
     let parsed = crate::podcasts::fetch_feed(&http, url)
         .await
         .map_err(Error::InvalidRequest)?;
-    let feed =
-        podcasts::create_feed(&state.database, request.music_folder_id, url, &parsed.title).await?;
+    let feed = podcasts::upsert_feed_metadata(&state.database, url, &parsed).await?;
 
     let database = state.database.clone();
     let background_feed = feed.clone();
@@ -118,8 +102,7 @@ pub async fn create_feed(
     Ok((StatusCode::CREATED, Json(PodcastFeedInfo::from(feed))))
 }
 
-/// DELETE /api/podcasts/feeds/{id} - Unsubscribe. Downloaded episodes stay in
-/// the library.
+/// DELETE /api/podcasts/feeds/{id}
 pub async fn delete_feed(
     user: AuthenticatedUser,
     State(state): State<Arc<AppState>>,

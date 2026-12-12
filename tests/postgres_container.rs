@@ -366,6 +366,26 @@ fn test_postgres_seaorm_entities_round_trip() {
             .count(conn)
             .await
             .unwrap();
+        entity::podcast_feeds::Entity::find()
+            .count(conn)
+            .await
+            .unwrap();
+        entity::podcast_episodes::Entity::find()
+            .count(conn)
+            .await
+            .unwrap();
+        entity::podcast_subscriptions::Entity::find()
+            .count(conn)
+            .await
+            .unwrap();
+        entity::podcast_subscription_labels::Entity::find()
+            .count(conn)
+            .await
+            .unwrap();
+        entity::podcast_episode_user_states::Entity::find()
+            .count(conn)
+            .await
+            .unwrap();
 
         // Round-trip a song row to exercise BIGINT, BOOLEAN, TIMESTAMPTZ,
         // DOUBLE and optional columns all together.
@@ -439,6 +459,57 @@ fn test_postgres_seaorm_entities_round_trip() {
         assert_eq!(refetched.file_size, 4_321_000);
         assert_eq!(refetched.file_mtime, Some(1_700_000_000));
         assert_eq!(refetched.original_replaygain_track_gain, Some(-7.5));
+
+        // Podcast episodes: a re-check with the same guid updates the row in
+        // place, keeps its song and first_seen_at, and creates no duplicate.
+        use ferrotune::db::repo::podcasts;
+        use ferrotune::podcasts::parse_feed;
+        let feed_xml = |title: &str| {
+            format!(
+                r#"<rss><channel><title>Show</title>
+                <item><title>{title}</title><guid>ep-1</guid>
+                      <pubDate>Tue, 02 Dec 2025 10:00:00 GMT</pubDate>
+                      <enclosure url="https://x/ep-1.mp3"/></item>
+                </channel></rss>"#
+            )
+        };
+        let feed = podcasts::upsert_feed_metadata(
+            &database,
+            "https://x/pg-feed.xml",
+            &parse_feed(&feed_xml("First")).unwrap(),
+        )
+        .await
+        .unwrap();
+        podcasts::upsert_episodes(
+            &database,
+            feed.id,
+            &parse_feed(&feed_xml("First")).unwrap().episodes,
+        )
+        .await
+        .unwrap();
+        let episode = podcasts::list_episodes(&database, feed.id)
+            .await
+            .unwrap()
+            .remove(0);
+        podcasts::set_episode_song(&database, episode.id, Some("song-pg"))
+            .await
+            .unwrap();
+
+        let later = parse_feed(&feed_xml("Renamed")).unwrap();
+        let refreshed = podcasts::upsert_feed_metadata(&database, "https://x/pg-feed.xml", &later)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.id, feed.id);
+        podcasts::upsert_episodes(&database, feed.id, &later.episodes)
+            .await
+            .unwrap();
+
+        let episodes = podcasts::list_episodes(&database, feed.id).await.unwrap();
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].id, episode.id);
+        assert_eq!(episodes[0].title, "Renamed");
+        assert_eq!(episodes[0].song_id.as_deref(), Some("song-pg"));
+        assert_eq!(episodes[0].first_seen_at, episode.first_seen_at);
     });
 }
 

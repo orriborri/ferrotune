@@ -9,7 +9,6 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class PodcastFeedInfo(
     val id: Long,
-    val musicFolderId: Long,
     val url: String,
     val title: String? = null,
     val lastCheckedAt: String? = null,

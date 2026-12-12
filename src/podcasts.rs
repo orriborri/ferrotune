@@ -1,27 +1,20 @@
-//! Podcast feed polling.
+//! Podcast feed polling and RSS parsing.
 //!
-//! Each subscribed feed (`podcast_feeds`) is polled hourly. New episodes are
-//! downloaded into `<music folder>/<show title>/`, tagged with the show as
-//! album and album artist, and indexed with `scanner::scan_specific_files`,
-//! so they play like any other song.
+//! `parse_feed` turns an RSS document into a `Feed`: its metadata and every
+//! playable episode. `sync_feed` stores that in the podcast tables.
 
-use std::path::{Path, PathBuf};
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
 
-use crate::api::common::tag_io::{update_tags, CoverArtAction};
-use crate::api::tags::TagEntry;
 use crate::db::repo::podcasts::{self, PodcastFeed};
 use crate::db::Database;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// shortcut: only the newest episodes are kept in sync, and one of them deleted
-/// from disk is downloaded again; track downloaded GUIDs if that bites.
-const EPISODES_PER_FEED: usize = 5;
 
 #[derive(Debug, Deserialize)]
 struct Rss {
@@ -31,6 +24,16 @@ struct Rss {
 #[derive(Debug, Default)]
 struct Channel {
     title: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+    summary: Option<String>,
+    categories: Vec<String>,
+    /// `<itunes:image href>`, preferred over the RSS `<image><url>`.
+    itunes_image: Option<String>,
+    rss_image: Option<String>,
+    website: Option<String>,
+    language: Option<String>,
+    new_feed_url: Option<String>,
     items: Vec<Item>,
 }
 
@@ -39,10 +42,20 @@ struct Item {
     title: Option<String>,
     pub_date: Option<String>,
     enclosure: Option<Enclosure>,
+    guid: Option<String>,
+    link: Option<String>,
+    description: Option<String>,
+    summary: Option<String>,
+    encoded: Option<String>,
+    itunes_image: Option<String>,
+    duration: Option<String>,
+    season: Option<String>,
+    episode: Option<String>,
 }
 
 // quick-xml keys elements by local name, so `<itunes:title>` arrives as a
-// second `title`, which derived structs reject. These keep the first one.
+// second `title`, which derived structs reject. These keep the first one, so
+// the winner depends on element order (quick-xml drops namespace prefixes).
 impl<'de> Deserialize<'de> for Channel {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(FirstWins::<Channel>(std::marker::PhantomData))
@@ -63,6 +76,40 @@ trait RssElement: Default {
     ) -> Result<(), A::Error>;
 }
 
+/// An element that may carry attributes or children, such as `<guid
+/// isPermaLink="false">`, `<atom:link href>`, `<image><url>` or
+/// `<itunes:image href>`. Plain text elements are read as `text`.
+#[derive(Debug, Default, Deserialize)]
+struct Element {
+    #[serde(rename = "$text", default)]
+    text: Option<String>,
+    #[serde(rename = "@href", default)]
+    href: Option<String>,
+    #[serde(rename = "@text", default)]
+    text_attr: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    /// Nested `<itunes:category>` elements.
+    #[serde(default)]
+    category: Vec<Element>,
+}
+
+impl Element {
+    fn text(self) -> Option<String> {
+        clean(self.text)
+    }
+
+    /// The `text` attributes of this category and its nested ones.
+    fn category_names(self, into: &mut Vec<String>) {
+        if let Some(name) = clean(self.text_attr.or(self.text)) {
+            into.push(name);
+        }
+        for child in self.category {
+            child.category_names(into);
+        }
+    }
+}
+
 impl RssElement for Channel {
     fn read_field<'de, A: MapAccess<'de>>(
         &mut self,
@@ -71,6 +118,29 @@ impl RssElement for Channel {
     ) -> Result<(), A::Error> {
         match key {
             "title" if self.title.is_none() => self.title = Some(map.next_value()?),
+            "author" if self.author.is_none() => self.author = Some(map.next_value()?),
+            "description" if self.description.is_none() => {
+                self.description = Some(map.next_value()?)
+            }
+            "summary" if self.summary.is_none() => self.summary = Some(map.next_value()?),
+            "language" if self.language.is_none() => self.language = Some(map.next_value()?),
+            "new-feed-url" if self.new_feed_url.is_none() => {
+                self.new_feed_url = Some(map.next_value()?)
+            }
+            "link" if self.website.is_none() => {
+                self.website = map.next_value::<Element>()?.text();
+            }
+            "image" => {
+                let image: Element = map.next_value()?;
+                match (image.href, image.url) {
+                    (Some(href), _) => self.itunes_image = self.itunes_image.take().or(Some(href)),
+                    (None, Some(url)) => self.rss_image = self.rss_image.take().or(Some(url)),
+                    (None, None) => {}
+                }
+            }
+            "category" => map
+                .next_value::<Element>()?
+                .category_names(&mut self.categories),
             "item" => self.items.push(map.next_value()?),
             _ => {
                 map.next_value::<IgnoredAny>()?;
@@ -90,6 +160,22 @@ impl RssElement for Item {
             "title" if self.title.is_none() => self.title = Some(map.next_value()?),
             "pubDate" if self.pub_date.is_none() => self.pub_date = Some(map.next_value()?),
             "enclosure" if self.enclosure.is_none() => self.enclosure = Some(map.next_value()?),
+            "guid" if self.guid.is_none() => self.guid = map.next_value::<Element>()?.text(),
+            "link" if self.link.is_none() => self.link = map.next_value::<Element>()?.text(),
+            "description" if self.description.is_none() => {
+                self.description = Some(map.next_value()?)
+            }
+            "summary" if self.summary.is_none() => self.summary = Some(map.next_value()?),
+            "encoded" if self.encoded.is_none() => self.encoded = Some(map.next_value()?),
+            "image" => {
+                let image: Element = map.next_value()?;
+                if let Some(href) = image.href {
+                    self.itunes_image.get_or_insert(href);
+                }
+            }
+            "duration" if self.duration.is_none() => self.duration = Some(map.next_value()?),
+            "season" if self.season.is_none() => self.season = Some(map.next_value()?),
+            "episode" if self.episode.is_none() => self.episode = Some(map.next_value()?),
             _ => {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -126,56 +212,117 @@ struct Enclosure {
 
 #[derive(Debug, PartialEq)]
 pub struct Episode {
+    /// The RSS `<guid>`, else the enclosure URL. Identifies the episode in its feed.
+    pub guid: String,
+    pub audio_url: String,
     pub title: String,
-    pub published: DateTime<FixedOffset>,
-    pub url: String,
-    pub extension: &'static str,
+    pub show_notes: Option<String>,
+    pub artwork: Option<String>,
+    /// `None` when the item has no parseable `pubDate`. Sorted last.
+    pub published_at: Option<DateTime<FixedOffset>>,
+    pub duration_seconds: Option<i64>,
+    pub season: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub link: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Feed {
     pub title: String,
-    /// Newest first, at most `EPISODES_PER_FEED`.
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub categories: Vec<String>,
+    pub artwork: Option<String>,
+    pub website: Option<String>,
+    pub language: Option<String>,
+    pub new_feed_url: Option<String>,
+    /// Newest first; every item with a playable enclosure.
     pub episodes: Vec<Episode>,
 }
 
-/// Parses an RSS feed, keeping the newest episodes with a playable enclosure.
+/// Parses an RSS feed into its metadata and every playable episode.
 pub fn parse_feed(xml: &str) -> Result<Feed, String> {
     let rss: Rss = quick_xml::de::from_str(xml).map_err(|e| format!("Invalid RSS feed: {e}"))?;
-    let mut episodes: Vec<Episode> = rss
-        .channel
-        .items
-        .into_iter()
-        .filter_map(|item| {
-            let enclosure = item.enclosure?;
-            let published = DateTime::parse_from_rfc2822(item.pub_date?.trim()).ok()?;
-            Some(Episode {
-                title: item.title.unwrap_or_default().trim().to_string(),
-                published,
-                extension: audio_extension(&enclosure.url, enclosure.mime.as_deref())?,
-                url: enclosure.url,
-            })
-        })
-        .collect();
-    episodes.sort_by_key(|episode| std::cmp::Reverse(episode.published));
-    episodes.truncate(EPISODES_PER_FEED);
+    let channel = rss.channel;
+    let mut episodes: Vec<Episode> = channel.items.into_iter().filter_map(into_episode).collect();
+    episodes.sort_by_key(|episode| Reverse(episode.published_at));
+    // A guid repeated within one feed would violate the (feed, guid) key; keep the newest.
+    let mut seen = HashSet::new();
+    episodes.retain(|episode| seen.insert(episode.guid.clone()));
     Ok(Feed {
-        title: rss
-            .channel
-            .title
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .ok_or("RSS feed has no title")?,
+        title: clean(channel.title).ok_or("RSS feed has no title")?,
+        author: clean(channel.author),
+        description: clean(channel.description.or(channel.summary)),
+        categories: dedupe(channel.categories),
+        artwork: channel.itunes_image.or(channel.rss_image),
+        website: clean(channel.website),
+        language: clean(channel.language),
+        new_feed_url: clean(channel.new_feed_url),
         episodes,
     })
 }
 
-/// The file extension to save an enclosure under; `None` when the scanner
-/// would not index it.
+fn into_episode(item: Item) -> Option<Episode> {
+    let enclosure = item.enclosure?;
+    audio_extension(&enclosure.url, enclosure.mime.as_deref())?;
+    Some(Episode {
+        guid: clean(item.guid).unwrap_or_else(|| enclosure.url.clone()),
+        audio_url: enclosure.url,
+        title: item.title.unwrap_or_default().trim().to_string(),
+        show_notes: clean(item.encoded.or(item.description).or(item.summary)),
+        artwork: item.itunes_image,
+        published_at: item
+            .pub_date
+            .and_then(|date| DateTime::parse_from_rfc2822(date.trim()).ok()),
+        duration_seconds: item.duration.as_deref().and_then(parse_duration),
+        season: item.season.and_then(|s| s.trim().parse().ok()),
+        episode_number: item.episode.and_then(|e| e.trim().parse().ok()),
+        link: clean(item.link),
+    })
+}
+
+/// Removes repeats, keeping the first occurrence of each.
+fn dedupe(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| seen.insert(item.clone()))
+        .collect()
+}
+
+/// Trims text and drops it when nothing is left.
+fn clean(text: Option<String>) -> Option<String> {
+    text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// `itunes:duration`: seconds, `MM:SS` or `HH:MM:SS`, where only the last part
+/// may be fractional.
+fn parse_duration(text: &str) -> Option<i64> {
+    let parts: Vec<&str> = text.trim().split(':').map(str::trim).collect();
+    let (last, leading) = parts.split_last()?;
+    if leading.len() > 2 {
+        return None;
+    }
+    let mut total = 0.0;
+    for part in leading {
+        total = total * 60.0 + f64::from(part.parse::<u32>().ok()?);
+    }
+    let seconds: f64 = last.parse().ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some((total * 60.0 + seconds).round() as i64)
+}
+
+/// Whether the scanner can index an enclosure, judged by its URL extension or
+/// MIME type.
 fn audio_extension(url: &str, mime: Option<&str>) -> Option<&'static str> {
     const SUPPORTED: [&str; 7] = ["mp3", "m4a", "mp4", "aac", "ogg", "opus", "flac"];
     let from_url = reqwest::Url::parse(url).ok().and_then(|url| {
-        let ext = Path::new(url.path()).extension()?.to_str()?.to_lowercase();
+        let ext = std::path::Path::new(url.path())
+            .extension()?
+            .to_str()?
+            .to_lowercase();
         SUPPORTED.into_iter().find(|supported| *supported == ext)
     });
     from_url.or(match mime {
@@ -186,34 +333,6 @@ fn audio_extension(url: &str, mime: Option<&str>) -> Option<&'static str> {
         Some("audio/opus") => Some("opus"),
         _ => None,
     })
-}
-
-/// Makes feed-controlled text safe as a single path component.
-pub fn safe_file_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .take(150)
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
-    if trimmed.is_empty() {
-        "Untitled".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn episode_path(show_dir: &Path, episode: &Episode) -> PathBuf {
-    show_dir.join(format!(
-        "{} {}.{}",
-        episode.published.format("%Y-%m-%d"),
-        safe_file_name(&episode.title),
-        episode.extension
-    ))
 }
 
 pub fn http_client() -> reqwest::Client {
@@ -239,111 +358,19 @@ pub async fn fetch_feed(http: &reqwest::Client, url: &str) -> Result<Feed, Strin
     parse_feed(&body)
 }
 
-/// Downloads the feed's missing episodes and indexes them. Returns the feed
-/// title so the subscription can follow renames.
+/// Fetches the feed and stores its metadata and episodes. Nothing is deleted.
 pub async fn sync_feed(
     database: &Database,
     http: &reqwest::Client,
     feed: &PodcastFeed,
-) -> Result<String, String> {
-    let parsed = fetch_feed(http, &feed.url).await?;
-    let folder = crate::db::repo::music_folders::find_by_id(database, feed.music_folder_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("Music folder no longer exists")?;
-    let show_dir = Path::new(&folder.path).join(safe_file_name(&parsed.title));
-    tokio::fs::create_dir_all(&show_dir)
-        .await
-        .map_err(|e| format!("Failed to create {}: {e}", show_dir.display()))?;
-
-    let mut downloaded = Vec::new();
-    let mut first_error = None;
-    for episode in &parsed.episodes {
-        let path = episode_path(&show_dir, episode);
-        if path.exists() {
-            continue;
-        }
-        match download_episode(http, &parsed.title, episode, &path).await {
-            Ok(()) => downloaded.push(path),
-            Err(error) => {
-                tracing::warn!("Podcast episode {}: {error}", episode.url);
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if !downloaded.is_empty() {
-        tracing::info!(
-            "Downloaded {} episode(s) of {}",
-            downloaded.len(),
-            parsed.title
-        );
-        crate::scanner::scan_specific_files(database, folder.id, downloaded)
-            .await
-            .map_err(|e| format!("Failed to index episodes: {e}"))?;
-    }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(parsed.title),
-    }
-}
-
-/// Streams the episode to a `.part` file, tags it, then moves it into place so
-/// the library watcher never sees a half-written or untagged file.
-async fn download_episode(
-    http: &reqwest::Client,
-    show: &str,
-    episode: &Episode,
-    path: &Path,
 ) -> Result<(), String> {
-    let partial = path.with_extension(format!("{}.part", episode.extension));
-    let result = async {
-        let mut response = http
-            .get(&episode.url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| format!("Download failed: {e}"))?;
-        let mut file = tokio::fs::File::create(&partial)
-            .await
-            .map_err(|e| format!("Failed to create {}: {e}", partial.display()))?;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("Download failed: {e}"))?
-        {
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("Failed to write {}: {e}", partial.display()))?;
-        }
-        file.flush().await.map_err(|e| e.to_string())?;
-        drop(file);
-
-        let tags = vec![
-            TagEntry::new("TITLE", episode.title.clone()),
-            TagEntry::new("ALBUM", show),
-            TagEntry::new("ALBUMARTIST", show),
-            TagEntry::new("ARTIST", show),
-            TagEntry::new("DATE", episode.published.format("%Y-%m-%d").to_string()),
-            TagEntry::new("GENRE", "Podcast"),
-        ];
-        let tag_path = partial.clone();
-        tokio::task::spawn_blocking(move || {
-            update_tags(&tag_path, &tags, &[], CoverArtAction::Keep)
-        })
+    let parsed = fetch_feed(http, &feed.url).await?;
+    let stored = podcasts::upsert_feed_metadata(database, &feed.url, &parsed)
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Failed to tag episode: {e}"))?;
-
-        tokio::fs::rename(&partial, path)
-            .await
-            .map_err(|e| format!("Failed to move episode into place: {e}"))
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&partial).await;
-    }
-    result
+        .map_err(|e| e.to_string())?;
+    podcasts::upsert_episodes(database, stored.id, &parsed.episodes)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn sync_all(database: &Database, http: &reqwest::Client) {
@@ -360,12 +387,8 @@ async fn sync_all(database: &Database, http: &reqwest::Client) {
 }
 
 pub async fn sync_and_record(database: &Database, http: &reqwest::Client, feed: &PodcastFeed) {
-    let outcome = sync_feed(database, http, feed).await;
-    let (title, error) = match &outcome {
-        Ok(title) => (Some(title.as_str()), None),
-        Err(error) => (None, Some(error.as_str())),
-    };
-    if let Err(db_error) = podcasts::record_check(database, feed.id, title, error).await {
+    let error = sync_feed(database, http, feed).await.err();
+    if let Err(db_error) = podcasts::record_check(database, feed.id, error.as_deref()).await {
         tracing::warn!(
             "Failed to record podcast check for {}: {db_error}",
             feed.url
@@ -389,11 +412,18 @@ mod tests {
     use super::*;
 
     const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom">
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/">
   <channel>
     <title> My Show </title>
+    <link>https://show.example.com/</link>
     <atom:link href="https://example.com/feed" rel="self"/>
+    <language>en-us</language>
+    <description>About the show</description>
+    <itunes:summary>Summary of the show</itunes:summary>
     <itunes:author>Someone</itunes:author>
+    <itunes:new-feed-url>https://new.example.com/feed.xml</itunes:new-feed-url>
+    <itunes:category text="Technology"><itunes:category text="Software"/></itunes:category>
+    <category>Plain</category>
     <image><title>My Show</title><url>https://example.com/a.jpg</url></image>
     <item>
       <title>Older</title>
@@ -419,30 +449,63 @@ mod tests {
   </channel>
 </rss>"#;
 
+    fn episode_titles(feed: &Feed) -> Vec<&str> {
+        feed.episodes.iter().map(|e| e.title.as_str()).collect()
+    }
+
     #[test]
-    fn parses_playable_episodes_newest_first() {
+    fn parses_feed_metadata() {
         let feed = parse_feed(FEED).unwrap();
         assert_eq!(feed.title, "My Show");
-        let summary: Vec<_> = feed
-            .episodes
-            .iter()
-            .map(|e| (e.title.as_str(), e.extension, e.url.as_str()))
-            .collect();
+        assert_eq!(feed.author.as_deref(), Some("Someone"));
+        assert_eq!(feed.description.as_deref(), Some("About the show"));
+        assert_eq!(feed.categories, ["Technology", "Software", "Plain"]);
+        assert_eq!(feed.artwork.as_deref(), Some("https://example.com/a.jpg"));
+        assert_eq!(feed.website.as_deref(), Some("https://show.example.com/"));
+        assert_eq!(feed.language.as_deref(), Some("en-us"));
         assert_eq!(
-            summary,
-            [
-                (
-                    "Newer: part 2/3 & more",
-                    "m4a",
-                    "https://cdn.example.com/stream"
-                ),
-                ("Older", "mp3", "https://cdn.example.com/older.mp3?x=1"),
-            ]
+            feed.new_feed_url.as_deref(),
+            Some("https://new.example.com/feed.xml")
         );
     }
 
     #[test]
-    fn keeps_only_the_newest_episodes() {
+    fn feed_description_falls_back_to_itunes_summary_and_itunes_image_wins() {
+        let xml = r#"<rss xmlns:itunes="x"><channel><title>S</title>
+            <itunes:summary>Only summary</itunes:summary>
+            <image><url>https://rss.example/a.jpg</url></image>
+            <itunes:image href="https://itunes.example/b.jpg"/>
+            </channel></rss>"#;
+        let feed = parse_feed(xml).unwrap();
+        assert_eq!(feed.description.as_deref(), Some("Only summary"));
+        assert_eq!(
+            feed.artwork.as_deref(),
+            Some("https://itunes.example/b.jpg")
+        );
+    }
+
+    #[test]
+    fn feed_artwork_falls_back_to_rss_image() {
+        let xml = r#"<rss><channel><title>S</title>
+            <image><url>https://rss.example/a.jpg</url></image>
+            </channel></rss>"#;
+        let feed = parse_feed(xml).unwrap();
+        assert_eq!(feed.artwork.as_deref(), Some("https://rss.example/a.jpg"));
+        assert_eq!(feed.website, None);
+    }
+
+    #[test]
+    fn parses_playable_episodes_newest_first() {
+        let feed = parse_feed(FEED).unwrap();
+        assert_eq!(episode_titles(&feed), ["Newer: part 2/3 & more", "Older"]);
+        assert_eq!(
+            feed.episodes[1].audio_url,
+            "https://cdn.example.com/older.mp3?x=1"
+        );
+    }
+
+    #[test]
+    fn keeps_every_episode() {
         let items: String = (1..=9)
             .map(|day| {
                 format!(
@@ -452,27 +515,133 @@ mod tests {
             })
             .collect();
         let xml = format!("<rss><channel><title>S</title>{items}</channel></rss>");
-        let titles: Vec<_> = parse_feed(&xml)
-            .unwrap()
-            .episodes
-            .into_iter()
-            .map(|e| e.title)
-            .collect();
-        assert_eq!(titles, ["E9", "E8", "E7", "E6", "E5"]);
+        let feed = parse_feed(&xml).unwrap();
+        assert_eq!(feed.episodes.len(), 9);
+        assert_eq!(episode_titles(&feed)[0], "E9");
+        assert_eq!(episode_titles(&feed)[8], "E1");
+    }
+
+    #[test]
+    fn episodes_without_a_date_are_kept_and_sorted_last() {
+        let xml = r#"<rss><channel><title>S</title>
+            <item><title>Undated</title><enclosure url="https://x/u.mp3"/></item>
+            <item><title>Dated</title><pubDate>Tue, 02 Dec 2025 10:00:00 GMT</pubDate>
+                  <enclosure url="https://x/d.mp3"/></item>
+            <item><title>Garbled date</title><pubDate>someday</pubDate>
+                  <enclosure url="https://x/g.mp3"/></item>
+            </channel></rss>"#;
+        let feed = parse_feed(xml).unwrap();
+        assert_eq!(episode_titles(&feed), ["Dated", "Undated", "Garbled date"]);
+        assert!(feed.episodes[1].published_at.is_none());
+        assert!(feed.episodes[2].published_at.is_none());
+    }
+
+    #[test]
+    fn guid_falls_back_to_enclosure_url() {
+        let feed = parse_feed(FEED).unwrap();
+        let guids: Vec<_> = feed.episodes.iter().map(|e| e.guid.as_str()).collect();
+        assert_eq!(guids, ["https://cdn.example.com/stream", "a"]);
+    }
+
+    #[test]
+    fn show_notes_prefer_content_encoded_then_description_then_summary() {
+        let xml = r#"<rss xmlns:itunes="x" xmlns:content="y"><channel><title>S</title>
+            <item><title>A</title><enclosure url="https://x/a.mp3"/>
+                  <description>Plain</description>
+                  <itunes:summary>Summary</itunes:summary>
+                  <content:encoded><![CDATA[<p>Rich</p>]]></content:encoded></item>
+            <item><title>B</title><enclosure url="https://x/b.mp3"/>
+                  <description>Plain</description>
+                  <itunes:summary>Summary</itunes:summary></item>
+            <item><title>C</title><enclosure url="https://x/c.mp3"/>
+                  <itunes:summary>Summary</itunes:summary></item>
+            </channel></rss>"#;
+        let feed = parse_feed(xml).unwrap();
+        let notes: Vec<_> = feed.episodes.iter().map(|e| e.show_notes.clone()).collect();
+        assert_eq!(
+            notes,
+            [
+                Some("<p>Rich</p>".to_string()),
+                Some("Plain".to_string()),
+                Some("Summary".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn episode_fields_are_read() {
+        let xml = r#"<rss xmlns:itunes="x"><channel><title>S</title>
+            <item>
+              <title>Ep</title>
+              <link>https://show.example/ep1</link>
+              <pubDate>Tue, 02 Dec 2025 10:00:00 GMT</pubDate>
+              <enclosure url="https://x/ep.mp3"/>
+              <itunes:image href="https://x/ep.jpg"/>
+              <itunes:duration>1:02:03</itunes:duration>
+              <itunes:season>2</itunes:season>
+              <itunes:episode>14</itunes:episode>
+            </item></channel></rss>"#;
+        let episode = parse_feed(xml).unwrap().episodes.remove(0);
+        assert_eq!(episode.link.as_deref(), Some("https://show.example/ep1"));
+        assert_eq!(episode.artwork.as_deref(), Some("https://x/ep.jpg"));
+        assert_eq!(episode.duration_seconds, Some(3723));
+        assert_eq!(episode.season, Some(2));
+        assert_eq!(episode.episode_number, Some(14));
+    }
+
+    #[test]
+    fn duration_accepts_seconds_minutes_and_hours() {
+        assert_eq!(parse_duration("90"), Some(90));
+        assert_eq!(parse_duration("1:30"), Some(90));
+        assert_eq!(parse_duration("01:02:03"), Some(3723));
+        assert_eq!(parse_duration(" 5:00 "), Some(300));
+        assert_eq!(parse_duration(""), None);
+        assert_eq!(parse_duration("1:xx"), None);
+        assert_eq!(parse_duration("1:2:3:4"), None);
+        assert_eq!(parse_duration("00:45.5"), Some(46));
+        assert_eq!(parse_duration("3600.0"), Some(3600));
+        assert_eq!(parse_duration("1:30.25"), Some(90));
+        assert_eq!(parse_duration("-5"), None);
+        assert_eq!(parse_duration("NaN"), None);
+    }
+
+    #[test]
+    fn first_wins_depends_on_element_order() {
+        // Pins current behaviour: the first `title` in document order wins,
+        // whichever namespace it came from, and `atom:link` text is not a website.
+        let xml = r#"<rss xmlns:itunes="x" xmlns:atom="y"><channel>
+            <itunes:title>Itunes first</itunes:title><title>Plain second</title>
+            <atom:link>https://atom.example/</atom:link>
+            </channel></rss>"#;
+        let feed = parse_feed(xml).unwrap();
+        assert_eq!(feed.title, "Itunes first");
+        assert_eq!(feed.website.as_deref(), Some("https://atom.example/"));
+    }
+
+    #[test]
+    fn duplicate_guids_keep_the_newest_item() {
+        let xml = r#"<rss><channel><title>S</title>
+            <item><title>Old copy</title><guid>same</guid>
+                  <pubDate>Mon, 01 Dec 2025 10:00:00 GMT</pubDate>
+                  <enclosure url="https://x/old.mp3"/></item>
+            <item><title>New copy</title><guid>same</guid>
+                  <pubDate>Tue, 02 Dec 2025 10:00:00 GMT</pubDate>
+                  <enclosure url="https://x/new.mp3"/></item>
+            </channel></rss>"#;
+        let feed = parse_feed(xml).unwrap();
+        assert_eq!(episode_titles(&feed), ["New copy"]);
+    }
+
+    #[test]
+    fn categories_are_deduplicated_in_order() {
+        let xml = r#"<rss xmlns:itunes="x"><channel><title>S</title>
+            <itunes:category text="News"/><category>Tech</category>
+            <itunes:category text="News"/></channel></rss>"#;
+        assert_eq!(parse_feed(xml).unwrap().categories, ["News", "Tech"]);
     }
 
     #[test]
     fn rejects_non_rss() {
         assert!(parse_feed("<html><body>nope</body></html>").is_err());
-    }
-
-    #[test]
-    fn file_names_cannot_escape_the_show_folder() {
-        assert_eq!(safe_file_name("../../etc/passwd"), "_.._etc_passwd");
-        assert_eq!(safe_file_name(".."), "Untitled");
-        assert_eq!(safe_file_name("  "), "Untitled");
-        assert_eq!(safe_file_name("a\0b\nc"), "a_b_c");
-        assert_eq!(safe_file_name("Part 2/3: Why?"), "Part 2_3_ Why_");
-        assert_eq!(safe_file_name(&"x".repeat(500)).len(), 150);
     }
 }

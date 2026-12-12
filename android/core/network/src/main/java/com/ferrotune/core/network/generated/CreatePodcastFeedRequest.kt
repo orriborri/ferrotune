@@ -9,5 +9,4 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class CreatePodcastFeedRequest(
     val url: String,
-    val musicFolderId: Long,
 )
