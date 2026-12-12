@@ -8,6 +8,7 @@ use crate::api::auth::FerrotuneAuthenticatedUser;
 use crate::api::AppState;
 use crate::db::repo::browse;
 use crate::db::repo::config as config_repo;
+use crate::db::repo::podcasts;
 use crate::error::{Error, FerrotuneApiError, FerrotuneApiResult};
 use axum::extract::State;
 use axum::response::Json;
@@ -126,13 +127,13 @@ pub async fn is_file_deletion_enabled(state: &AppState) -> bool {
 
 /// The Podcast Library, or `None` while unset, or once its music folder is
 /// deleted or disabled.
-pub async fn get_podcast_library_folder_id(state: &AppState) -> Option<i64> {
+pub async fn podcast_library_folder(database: &crate::db::Database) -> Option<i64> {
     let folder_id: Option<i64> = parse_json(
-        get_config_value(&state.database, KEY_PODCAST_LIBRARY_FOLDER_ID).await,
+        get_config_value(database, KEY_PODCAST_LIBRARY_FOLDER_ID).await,
         None,
     );
     let folder_id = folder_id?;
-    browse::get_enabled_music_folder(&state.database, folder_id)
+    browse::get_enabled_music_folder(database, folder_id)
         .await
         .ok()
         .flatten()
@@ -178,7 +179,7 @@ pub async fn get_server_config(
         get_config_value(database, KEY_INITIAL_SETUP_COMPLETE).await,
         DEFAULT_CONFIGURED,
     );
-    let podcast_library_folder_id = get_podcast_library_folder_id(&state).await;
+    let podcast_library_folder_id = podcast_library_folder(&state.database).await;
 
     Ok(Json(ServerConfigResponse {
         server_name,
@@ -248,6 +249,16 @@ pub async fn update_server_config(
             return Err(Error::InvalidRequest(format!(
                 "Music folder {folder_id} not found or disabled"
             ))
+            .into());
+        }
+        // Downloaded Episodes live in the Podcast Library; moving it would strand them.
+        if podcast_library_folder(&state.database).await != Some(folder_id)
+            && podcasts::any_episode_downloaded(database).await?
+        {
+            return Err(Error::InvalidRequest(
+                "The Podcast Library can't change while podcast episodes are downloaded"
+                    .to_string(),
+            )
             .into());
         }
         set_config_value(

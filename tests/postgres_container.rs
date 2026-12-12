@@ -566,6 +566,83 @@ fn test_postgres_seaorm_entities_round_trip() {
                 .unwrap()
                 .is_none()
         );
+
+        // Merging a feed into another: the duplicate episode keeps its Song,
+        // the subscriptions become one with the more generous retention and both
+        // labels, and the emptied feed is deleted.
+        let other = podcasts::upsert_feed_metadata(
+            &database,
+            "https://x/pg-other.xml",
+            &parse_feed(&feed_xml("Other")).unwrap(),
+        )
+        .await
+        .unwrap();
+        podcasts::upsert_episodes(
+            &database,
+            other.id,
+            &parse_feed(&feed_xml("Other")).unwrap().episodes,
+        )
+        .await
+        .unwrap();
+        podcasts::create_subscription(
+            &database,
+            subscriber.id,
+            feed.id,
+            "archive",
+            None,
+            None,
+            &["news".to_string()],
+        )
+        .await
+        .unwrap();
+        podcasts::create_subscription(
+            &database,
+            subscriber.id,
+            other.id,
+            "rolling",
+            Some(2),
+            None,
+            &["tech".to_string()],
+        )
+        .await
+        .unwrap();
+        // The earlier unsubscribe left a discard, which a new subscription clears.
+        let states = podcasts::list_user_states_for_feed(&database, feed.id)
+            .await
+            .unwrap();
+        assert!(states.iter().all(|state| !state.discarded));
+        assert!(podcasts::list_checked_feed_ids(&database)
+            .await
+            .unwrap()
+            .contains(&other.id));
+
+        let orphaned = podcasts::merge_feed(&database, feed.id, other.id)
+            .await
+            .unwrap();
+        assert!(orphaned.is_empty());
+        assert!(podcasts::find_feed_by_id(&database, feed.id)
+            .await
+            .unwrap()
+            .is_none());
+        let moved = podcasts::list_episodes(&database, other.id).await.unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].song_id.as_deref(), Some("song-pg"));
+        let merged = podcasts::find_subscription(&database, subscriber.id, other.id)
+            .await
+            .unwrap()
+            .expect("one subscription on the surviving feed");
+        assert_eq!(merged.retention, "archive");
+        assert_eq!(
+            podcasts::list_labels(&database, merged.id).await.unwrap(),
+            ["news", "tech"]
+        );
+        assert_eq!(
+            podcasts::list_subscriptions_for_feed(&database, other.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     });
 }
 

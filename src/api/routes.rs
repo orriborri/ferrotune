@@ -137,6 +137,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/podcasts/subscriptions/{id}",
             patch(podcasts::update_subscription).delete(podcasts::delete_subscription),
         )
+        .route(
+            "/podcasts/subscriptions/{id}/check",
+            post(podcasts::check_subscription),
+        )
         // Playlist folder endpoints
         .route("/playlist-folders", get(playlists::get_playlist_folders))
         .route("/playlist-folders", post(playlists::create_playlist_folder))

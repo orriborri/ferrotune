@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS podcast_subscriptions (
     rolling_count BIGINT CHECK(rolling_count > 0),
     backlog_count BIGINT CHECK(backlog_count >= 0),  -- NULL means All
     paused BOOLEAN NOT NULL DEFAULT FALSE,
+    paused_at TIMESTAMPTZ,  -- when paused became true; NULL while unpaused
     subscribed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK ((retention = 'rolling') = (rolling_count IS NOT NULL)),
     UNIQUE(user_id, feed_id)

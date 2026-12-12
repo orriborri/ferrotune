@@ -15,6 +15,8 @@ pub struct Model {
     /// `None` means All.
     pub backlog_count: Option<i64>,
     pub paused: bool,
+    /// When the Subscription was paused; Episodes first seen after it are not kept for it.
+    pub paused_at: Option<DateTimeWithTimeZone>,
     pub subscribed_at: DateTimeWithTimeZone,
 }
 

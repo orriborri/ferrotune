@@ -3,7 +3,7 @@
 //! and unsubscribing do not. Other users' subscriptions read as missing.
 
 use crate::api::auth::FerrotuneAuthenticatedUser as AuthenticatedUser;
-use crate::api::server_config::get_podcast_library_folder_id;
+use crate::api::server_config::podcast_library_folder;
 use crate::api::AppState;
 use crate::db::repo::podcasts::{self, PodcastFeed, PodcastSubscription};
 use crate::db::repo::users as users_repo;
@@ -139,7 +139,7 @@ async fn require_podcast_library(
     state: &AppState,
     user: &AuthenticatedUser,
 ) -> FerrotuneApiResult<()> {
-    let Some(folder_id) = get_podcast_library_folder_id(state).await else {
+    let Some(folder_id) = podcast_library_folder(&state.database).await else {
         return Err(Error::Conflict("The Podcast Library isn't chosen yet".to_string()).into());
     };
     let folder_ids =
@@ -229,21 +229,17 @@ pub async fn create_subscription(
     if request.backlog_count.is_some_and(|count| count < 0) {
         return Err(Error::InvalidRequest("backlogCount must be 0 or more".to_string()).into());
     }
-    if let Some(feed) = podcasts::find_feed_by_url(database, url).await? {
-        if podcasts::find_subscription(database, user.user_id, feed.id)
-            .await?
-            .is_some()
-        {
-            return Err(Error::Conflict(format!("Already subscribed to {url}")).into());
-        }
-    }
 
     let http = crate::podcasts::http_client();
-    let parsed = crate::podcasts::fetch_feed(&http, url)
+    let feed = crate::podcasts::add_feed(database, &http, url)
         .await
         .map_err(Error::InvalidRequest)?;
-    let feed = podcasts::upsert_feed_metadata(database, url, &parsed).await?;
-    podcasts::upsert_episodes(database, feed.id, &parsed.episodes).await?;
+    if podcasts::find_subscription(database, user.user_id, feed.id)
+        .await?
+        .is_some()
+    {
+        return Err(Error::Conflict(format!("Already subscribed to {url}")).into());
+    }
     podcasts::record_check(database, feed.id, None).await?;
     let subscription = podcasts::create_subscription(
         database,
@@ -255,6 +251,7 @@ pub async fn create_subscription(
         &clean_labels(request.labels.unwrap_or_default()),
     )
     .await?;
+    crate::podcasts::spawn_reconcile(database.clone(), feed.id);
 
     Ok((
         StatusCode::CREATED,
@@ -293,7 +290,27 @@ pub async fn update_subscription(
         labels.as_deref(),
     )
     .await?;
+    crate::podcasts::spawn_reconcile(database.clone(), current.feed_id);
     let updated = find_own_subscription(database, &user, id).await?;
+    Ok(Json(describe(database, updated).await?))
+}
+
+/// POST /api/podcasts/subscriptions/{id}/check - Checks the Feed now and
+/// reconciles its downloads. Returns the caller's subscription, which may
+/// have moved to another Feed if the Feed was merged.
+pub async fn check_subscription(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> FerrotuneApiResult<Json<PodcastSubscriptionInfo>> {
+    require_podcast_library(&state, &user).await?;
+    let database = &state.database;
+    let current = find_own_subscription(database, &user, id).await?;
+    let http = crate::podcasts::http_client();
+    let feed_id = crate::podcasts::sync_and_record(database, &http, current.feed_id).await;
+    let updated = podcasts::find_subscription(database, user.user_id, feed_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Podcast subscription {id} not found")))?;
     Ok(Json(describe(database, updated).await?))
 }
 
@@ -306,6 +323,7 @@ pub async fn delete_subscription(
 ) -> FerrotuneApiResult<StatusCode> {
     let subscription = find_own_subscription(&state.database, &user, id).await?;
     podcasts::unsubscribe(&state.database, &subscription).await?;
+    crate::podcasts::spawn_reconcile(state.database.clone(), subscription.feed_id);
     Ok(StatusCode::NO_CONTENT)
 }
 

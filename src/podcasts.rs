@@ -1,18 +1,29 @@
-//! Podcast feed polling and RSS parsing.
+//! Podcast feeds: RSS parsing, storing a fetched Feed, and the sync engine.
 //!
-//! `parse_feed` turns an RSS document into a `Feed`: its metadata and every
-//! playable episode. `sync_feed` stores that in the podcast tables.
+//! A check fetches a Feed and stores its metadata and Episodes. A reconcile
+//! makes the Downloaded Episodes match what subscribers Want (see GLOSSARY.md):
+//! it downloads Wanted Episodes into the Podcast Library, indexed as Songs, and
+//! deletes the files nobody Wants.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 
-use crate::db::repo::podcasts::{self, PodcastFeed};
+use crate::api::common::tag_io::{update_tags, CoverArtAction};
+use crate::api::tags::TagEntry;
+use crate::db::repo::podcasts::{
+    self, EpisodeUserState, PodcastEpisode, PodcastFeed, PodcastSubscription,
+};
+use crate::db::repo::scanner;
 use crate::db::Database;
+use crate::scanner::scan_specific_files;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
@@ -338,73 +349,504 @@ fn audio_extension(url: &str, mime: Option<&str>) -> Option<&'static str> {
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
+        // Per read, not per download: a stalled host fails instead of hanging the
+        // download, the feed lock and the poller behind it.
+        .read_timeout(Duration::from_secs(60))
+        // `get_following_redirects` follows redirects itself, so it can see permanent ones.
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("ferrotune/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("static reqwest client config")
 }
 
+const MAX_REDIRECTS: usize = 10;
+
+/// Whether a redirect hop counts as a permanent move. A downgrade from https to
+/// http is followed but not treated as one.
+fn hop_is_permanent(permanent: bool, from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    permanent && !(from.scheme() == "https" && to.scheme() == "http")
+}
+
+/// GETs `url`, following redirects by hand. Returns the final response and,
+/// when the last redirect was permanent, the URL it went to.
+async fn get_following_redirects(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(reqwest::Response, Option<String>), String> {
+    let mut current = reqwest::Url::parse(url).map_err(|e| format!("Invalid URL {url}: {e}"))?;
+    let mut moved_to = None;
+    // Still true while every hop so far was a permanent redirect.
+    let mut all_permanent = true;
+    for _ in 0..MAX_REDIRECTS {
+        let response = http
+            .get(current.clone())
+            .send()
+            .await
+            .map_err(|e| format!("Request to {current} failed: {e}"))?;
+        let status = response.status();
+        if !status.is_redirection() {
+            return Ok((response, moved_to));
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| format!("Redirect from {current} has no Location"))?;
+        let next = current
+            .join(location)
+            .map_err(|e| format!("Bad redirect target {location}: {e}"))?;
+        let permanent = matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::PERMANENT_REDIRECT
+        );
+        all_permanent &= hop_is_permanent(permanent, &current, &next);
+        // Only a chain made entirely of permanent hops counts as a move.
+        moved_to = all_permanent.then(|| next.to_string());
+        current = next;
+    }
+    Err(format!("More than {MAX_REDIRECTS} redirects from {url}"))
+}
+
 /// Largest feed body read; a bigger response is an error, not a truncated parse.
 const MAX_FEED_BYTES: usize = 20 * 1024 * 1024;
 
+/// Fetches and parses a feed. The second value is the URL a permanent redirect
+/// moved it to, if it did.
 // shortcut: any podcast user can make the server GET arbitrary URLs incl. LAN; reject non-global IPs if untrusted users get access
-pub async fn fetch_feed(http: &reqwest::Client, url: &str) -> Result<Feed, String> {
-    let mut response = http
-        .get(url)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| format!("Failed to fetch feed: {e}"))?;
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed to read feed: {e}"))?
-    {
-        if body.len() + chunk.len() > MAX_FEED_BYTES {
-            return Err(format!("Feed is larger than {MAX_FEED_BYTES} bytes"));
+pub async fn fetch_feed(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(Feed, Option<String>), String> {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (response, moved_to) = get_following_redirects(http, url).await?;
+        let mut response = response
+            .error_for_status()
+            .map_err(|e| format!("Failed to fetch feed: {e}"))?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("Failed to read feed: {e}"))?
+        {
+            if body.len() + chunk.len() > MAX_FEED_BYTES {
+                return Err(format!("Feed is larger than {MAX_FEED_BYTES} bytes"));
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
-    }
-    // shortcut: assumes UTF-8 (non-UTF-8 feeds get replacement characters); decode by charset if one shows up.
-    parse_feed(&String::from_utf8_lossy(&body))
+        // shortcut: assumes UTF-8 (non-UTF-8 feeds get replacement characters); decode by charset if one shows up.
+        Ok((parse_feed(&String::from_utf8_lossy(&body))?, moved_to))
+    })
+    .await
+    .map_err(|_| "Timed out fetching feed".to_string())?
 }
 
-/// Fetches the feed and stores its metadata and episodes. Nothing is deleted.
-pub async fn sync_feed(
+/// One check or reconcile per Feed at a time, so an Episode is never
+/// downloaded twice. Keyed by feed id; a feed merged away keeps its entry.
+static FEED_LOCKS: LazyLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+fn feed_lock(feed_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    FEED_LOCKS
+        .lock()
+        .expect("feed lock map")
+        .entry(feed_id)
+        .or_default()
+        .clone()
+}
+
+async fn lock_feed(feed_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+    feed_lock(feed_id).lock_owned().await
+}
+
+/// `None` when the Feed is busy; a merge then defers rather than waits.
+fn try_lock_feed(feed_id: i64) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    feed_lock(feed_id).try_lock_owned().ok()
+}
+
+fn is_web_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Adds a Feed for a new subscription: fetches `url` and stores what it
+/// publishes under the Feed it belongs to, following a move.
+pub async fn add_feed(
     database: &Database,
     http: &reqwest::Client,
-    feed: &PodcastFeed,
-) -> Result<(), String> {
-    let parsed = fetch_feed(http, &feed.url).await?;
-    let stored = podcasts::upsert_feed_metadata(database, &feed.url, &parsed)
+    url: &str,
+) -> Result<PodcastFeed, String> {
+    let (parsed, moved_to) = fetch_feed(http, url).await?;
+    let (parsed, target) = resolve_target(http, url, parsed, moved_to).await?;
+    store_fetched(database, None, &parsed, &target).await
+}
+
+/// Fetches a known Feed and stores its metadata and Episodes, following a
+/// move. Downloads nothing. Returns the Feed the content ended up in.
+pub async fn check_feed(
+    database: &Database,
+    http: &reqwest::Client,
+    feed_id: i64,
+) -> Result<PodcastFeed, String> {
+    let _guard = lock_feed(feed_id).await;
+    let feed = podcasts::find_feed_by_id(database, feed_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Feed no longer exists")?;
+    let (parsed, moved_to) = fetch_feed(http, &feed.url).await?;
+    let (parsed, target) = resolve_target(http, &feed.url, parsed, moved_to).await?;
+    store_fetched(database, Some(&feed), &parsed, &target).await
+}
+
+/// Where fetched content belongs. A permanent redirect moved the feed, and its
+/// content came from the new URL. A `itunes:new-feed-url` is fetched itself,
+/// so content is never stored under a URL it was not fetched from. A new URL
+/// that fails to fetch fails the check, leaving the feed where it was.
+async fn resolve_target(
+    http: &reqwest::Client,
+    requested: &str,
+    parsed: Feed,
+    moved_to: Option<String>,
+) -> Result<(Feed, String), String> {
+    let fetched_url = moved_to.unwrap_or_else(|| requested.to_string());
+    let new_url = parsed.new_feed_url.clone().filter(|url| {
+        *url != fetched_url
+            && is_web_url(url)
+            && !(fetched_url.starts_with("https://") && url.starts_with("http://"))
+    });
+    let Some(new_url) = new_url else {
+        return Ok((parsed, fetched_url));
+    };
+    let (feed, moved_again) = fetch_feed(http, &new_url)
+        .await
+        .map_err(|e| format!("new feed URL {new_url} failed: {e}"))?;
+    Ok((feed, moved_again.unwrap_or(new_url)))
+}
+
+/// Stores fetched content under the Feed at `target`. When `target` is another
+/// Feed, `current` is merged into it; when it is a new URL, `current` is renamed.
+async fn store_fetched(
+    database: &Database,
+    current: Option<&PodcastFeed>,
+    parsed: &Feed,
+    target: &str,
+) -> Result<PodcastFeed, String> {
+    let existing = podcasts::find_feed_by_url(database, target)
+        .await
+        .map_err(|e| e.to_string())?;
+    match (current, existing) {
+        (Some(current), Some(other)) if current.id != other.id => {
+            // Both feeds' episodes are touched, so the surviving feed must be idle too.
+            let _survivor = try_lock_feed(other.id).ok_or("merge deferred, retry next check")?;
+            let orphaned = podcasts::merge_feed(database, current.id, other.id)
+                .await
+                .map_err(|e| e.to_string())?;
+            for song_id in orphaned {
+                // The merged feed is stored either way; a stray file is only logged.
+                if let Err(error) = remove_song(database, &song_id).await {
+                    tracing::warn!("Failed to remove duplicate podcast song {song_id}: {error}");
+                }
+            }
+        }
+        (Some(current), None) => podcasts::rename_feed(database, current.id, target)
+            .await
+            .map_err(|e| e.to_string())?,
+        _ => {}
+    }
+    let stored = podcasts::upsert_feed_metadata(database, target, parsed)
         .await
         .map_err(|e| e.to_string())?;
     podcasts::upsert_episodes(database, stored.id, &parsed.episodes)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(stored)
+}
+
+/// Makes the Downloaded Episodes of a Feed match what its subscribers Want:
+/// downloads the Wanted Episodes that have no Song, and deletes the files of
+/// Songs nobody Wants. One failure does not stop the others; the first error
+/// is returned.
+pub async fn reconcile_feed(
+    database: &Database,
+    http: &reqwest::Client,
+    feed_id: i64,
+) -> Result<(), String> {
+    let _guard = lock_feed(feed_id).await;
+    let Some(feed) = podcasts::find_feed_by_id(database, feed_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    let episodes = podcasts::list_episodes(database, feed_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let subscriptions = podcasts::list_subscriptions_for_feed(database, feed_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let states = podcasts::list_user_states_for_feed(database, feed_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let wanted = wanted_episode_ids(&episodes, &subscriptions, &states);
+
+    let downloads: Vec<&PodcastEpisode> = episodes
+        .iter()
+        .filter(|e| e.song_id.is_none() && wanted.contains(&e.id))
+        .collect();
+    let removals: Vec<&PodcastEpisode> = episodes
+        .iter()
+        .filter(|e| e.song_id.is_some() && !wanted.contains(&e.id))
+        .collect();
+    if downloads.is_empty() && removals.is_empty() {
+        return Ok(());
+    }
+
+    let folder_id = crate::api::server_config::podcast_library_folder(database)
+        .await
+        .ok_or("The Podcast Library isn't chosen")?;
+    let folder = scanner::get_enabled_music_folder(database, folder_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("The Podcast Library folder is missing")?;
+
+    let mut first_error = None;
+    for episode in removals {
+        let Some(song_id) = episode.song_id.as_deref() else {
+            continue;
+        };
+        let outcome = async {
+            remove_song(database, song_id).await?;
+            podcasts::set_episode_song(database, episode.id, None)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(error) = outcome {
+            tracing::warn!(
+                "Failed to remove podcast episode {}: {error}",
+                episode.title
+            );
+            first_error.get_or_insert(error);
+        }
+    }
+    for episode in downloads {
+        if let Err(error) = download_episode(database, http, &folder, &feed, episode).await {
+            tracing::warn!("Podcast episode {} failed: {error}", episode.audio_url);
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Downloads one Episode into `<library>/<show>/<date> <title>.<ext>`, tags it
+/// from the Feed, indexes it and points the Episode at its Song.
+async fn download_episode(
+    database: &Database,
+    http: &reqwest::Client,
+    folder: &crate::db::models::MusicFolder,
+    feed: &PodcastFeed,
+    episode: &PodcastEpisode,
+) -> Result<(), String> {
+    let show = feed
+        .title
+        .clone()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| "Podcast".to_string());
+    let show_dir = Path::new(&folder.path).join(safe_file_name(&show));
+    tokio::fs::create_dir_all(&show_dir)
+        .await
+        .map_err(|e| format!("Failed to create {}: {e}", show_dir.display()))?;
+    let date = episode.published_at.unwrap_or(episode.first_seen_at);
+    let stem = format!(
+        "{} {}",
+        date.format("%Y-%m-%d"),
+        safe_file_name(&episode.title)
+    );
+
+    let (response, _) = get_following_redirects(http, &episode.audio_url).await?;
+    let mut response = response
+        .error_for_status()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        });
+    let ext = audio_extension(&episode.audio_url, mime.as_deref())
+        .ok_or_else(|| format!("Unsupported audio for {}", episode.audio_url))?;
+
+    let (path, partial, mut file) = create_unused_file(&show_dir, &stem, ext).await?;
+    let result = async {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("Download failed: {e}"))?
+        {
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("Failed to write {}: {e}", partial.display()))?;
+        }
+        file.flush().await.map_err(|e| e.to_string())?;
+        drop(file);
+
+        let mut tags = vec![
+            TagEntry::new("TITLE", episode.title.clone()),
+            TagEntry::new("ALBUM", show.clone()),
+            TagEntry::new("ALBUMARTIST", show.clone()),
+            TagEntry::new(
+                "ARTIST",
+                feed.author.clone().unwrap_or_else(|| show.clone()),
+            ),
+            TagEntry::new("GENRE", "Podcast"),
+        ];
+        if let Some(published) = episode.published_at {
+            tags.push(TagEntry::new(
+                "DATE",
+                published.format("%Y-%m-%d").to_string(),
+            ));
+        }
+        let tag_path = partial.clone();
+        tokio::task::spawn_blocking(move || {
+            update_tags(&tag_path, &tags, &[], CoverArtAction::Keep)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Failed to tag episode: {e}"))?;
+
+        tokio::fs::rename(&partial, &path)
+            .await
+            .map_err(|e| format!("Failed to move episode into place: {e}"))?;
+        scan_specific_files(database, folder.id, vec![path.clone()])
+            .await
+            .map_err(|e| format!("Failed to index episode: {e}"))?;
+        let relative = path
+            .strip_prefix(&folder.path)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .to_string();
+        let song_id = scanner::find_song_id_by_path(database.conn(), &relative, folder.id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Indexed song for {relative} not found"))?;
+        podcasts::set_episode_song(database, episode.id, Some(&song_id))
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    if result.is_err() {
+        // shortcut: a failure after indexing leaves that Song row until a full scan drops it as missing; delete the Song here instead, if that ever shows up
+        let _ = tokio::fs::remove_file(&partial).await;
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    result
+}
+
+/// Reserves `<dir>/<stem>.<ext>` (or `<stem> (n).<ext>`) by creating its
+/// `.part` file exclusively, so two downloads never pick the same name.
+/// Returns the final path, the partial path and the open partial file.
+async fn create_unused_file(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> Result<(PathBuf, PathBuf, tokio::fs::File), String> {
+    for n in 1..=1000 {
+        let name = if n == 1 {
+            stem.to_string()
+        } else {
+            format!("{stem} ({n})")
+        };
+        let path = dir.join(format!("{name}.{ext}"));
+        if path.exists() {
+            continue;
+        }
+        let partial = dir.join(format!("{name}.{ext}.part"));
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+            .await
+        {
+            Ok(file) => return Ok((path, partial, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Failed to create {}: {error}", partial.display())),
+        }
+    }
+    Err(format!("No free file name for {stem}.{ext}"))
+}
+
+/// Deletes a Song the way the scanner removes a missing file: the file goes,
+/// then it is rescanned, which drops the Song row and its playlist entries.
+async fn remove_song(database: &Database, song_id: &str) -> Result<(), String> {
+    let Some((relative, Some(folder_id))) = podcasts::find_song_location(database, song_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    let folder_path = scanner::get_music_folder_path(database.conn(), folder_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Music folder of the podcast song is missing")?;
+    let path = Path::new(&folder_path).join(&relative);
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Failed to delete {}: {error}", path.display())),
+    }
+    scan_specific_files(database, folder_id, vec![path])
+        .await
+        .map_err(|e| format!("Failed to remove {relative} from the library: {e}"))
+}
+
+/// Records a check's outcome on the Feed: the time, and the first error.
+async fn record_outcome(database: &Database, feed_id: i64, outcome: Result<(), String>) {
+    let error = outcome.err();
+    if let Err(db_error) = podcasts::record_check(database, feed_id, error.as_deref()).await {
+        tracing::warn!("Failed to record podcast check for feed {feed_id}: {db_error}");
+    }
+}
+
+/// Checks a Feed, then reconciles it even when the check failed (a subscriber
+/// may have left). Records the outcome. Returns the Feed the subscriptions
+/// ended up on, which differs from `feed_id` after a merge.
+pub async fn sync_and_record(database: &Database, http: &reqwest::Client, feed_id: i64) -> i64 {
+    let (id, checked) = match check_feed(database, http, feed_id).await {
+        Ok(feed) => (feed.id, Ok(())),
+        Err(error) => (feed_id, Err(error)),
+    };
+    let reconciled = reconcile_feed(database, http, id).await;
+    record_outcome(database, id, checked.and(reconciled)).await;
+    id
+}
+
+/// Reconciles a Feed in the background after its subscriptions changed. Only a
+/// failure is recorded: the check time and the last check's outcome stay.
+pub fn spawn_reconcile(database: Database, feed_id: i64) {
+    tokio::spawn(async move {
+        let http = http_client();
+        if let Err(error) = reconcile_feed(&database, &http, feed_id).await {
+            if let Err(db_error) = podcasts::record_error(&database, feed_id, &error).await {
+                tracing::warn!("Failed to record podcast error for feed {feed_id}: {db_error}");
+            }
+        }
+    });
 }
 
 async fn sync_all(database: &Database, http: &reqwest::Client) {
-    let feeds = match podcasts::list_feeds(database).await {
-        Ok(feeds) => feeds,
+    let feed_ids = match podcasts::list_checked_feed_ids(database).await {
+        Ok(ids) => ids,
         Err(error) => {
             tracing::warn!("Failed to list podcast feeds: {error}");
             return;
         }
     };
-    for feed in feeds {
-        sync_and_record(database, http, &feed).await;
-    }
-}
-
-pub async fn sync_and_record(database: &Database, http: &reqwest::Client, feed: &PodcastFeed) {
-    let error = sync_feed(database, http, feed).await.err();
-    if let Err(db_error) = podcasts::record_check(database, feed.id, error.as_deref()).await {
-        tracing::warn!(
-            "Failed to record podcast check for {}: {db_error}",
-            feed.url
-        );
+    for feed_id in feed_ids {
+        sync_and_record(database, http, feed_id).await;
     }
 }
 
@@ -417,6 +859,104 @@ pub fn spawn_poller(database: Database) -> tokio::task::JoinHandle<()> {
             sync_all(&database, &http).await;
         }
     })
+}
+
+/// Longest name kept, in bytes: leaves room in a 255-byte file name for the date and extension.
+const MAX_NAME_BYTES: usize = 180;
+
+/// Makes a feed-controlled name safe as a single path component.
+pub fn safe_file_name(name: &str) -> String {
+    let mut cleaned = String::new();
+    for c in name.chars().map(|c| match c {
+        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+        c if c.is_control() => '_',
+        c => c,
+    }) {
+        if cleaned.len() + c.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        cleaned.push(c);
+    }
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "Untitled".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// When an Episode counts as new: its publish date, else when it was first seen.
+fn order_key(episode: &PodcastEpisode) -> DateTime<FixedOffset> {
+    episode.published_at.unwrap_or(episode.first_seen_at)
+}
+
+/// The Episodes a Subscription's Retention keeps, given them newest first.
+fn retained_episode_ids(
+    newest_first: &[&PodcastEpisode],
+    subscription: &PodcastSubscription,
+) -> HashSet<i64> {
+    if subscription.retention == "rolling" {
+        let count = subscription.rolling_count.unwrap_or(0).max(0) as usize;
+        return newest_first.iter().take(count).map(|e| e.id).collect();
+    }
+    // Archive: everything published since subscribing, plus the newest Backlog of the rest.
+    let (after, before): (Vec<&PodcastEpisode>, Vec<&PodcastEpisode>) = newest_first
+        .iter()
+        .copied()
+        .partition(|e| order_key(e) >= subscription.subscribed_at);
+    let backlog = subscription
+        .backlog_count
+        .map_or(before.len(), |n| n.max(0) as usize);
+    after
+        .into_iter()
+        .chain(before.into_iter().take(backlog))
+        .map(|e| e.id)
+        .collect()
+}
+
+/// The Episodes some subscriber Wants kept (GLOSSARY.md "Wanted"). For each
+/// Subscription, Paused ones included: an Episode is Wanted unless Discarded,
+/// and it is within the Retention, Started or fetched by that user. A paused
+/// Subscription's Retention only sees Episodes first seen before it was paused,
+/// so it keeps its old ones and wants nothing newer.
+pub fn wanted_episode_ids(
+    episodes: &[PodcastEpisode],
+    subscriptions: &[PodcastSubscription],
+    states: &[EpisodeUserState],
+) -> HashSet<i64> {
+    let state_by_key: HashMap<(i64, i64), &EpisodeUserState> = states
+        .iter()
+        .map(|state| ((state.user_id, state.episode_id), state))
+        .collect();
+    let mut newest_first: Vec<&PodcastEpisode> = episodes.iter().collect();
+    newest_first.sort_by_key(|e| Reverse((order_key(e), e.id)));
+
+    let mut wanted = HashSet::new();
+    for subscription in subscriptions {
+        // A paused Subscription without a stamp (none is written) sees every Episode.
+        let visible: Vec<&PodcastEpisode> = match (subscription.paused, subscription.paused_at) {
+            (true, Some(paused_at)) => newest_first
+                .iter()
+                .copied()
+                .filter(|e| e.first_seen_at <= paused_at)
+                .collect(),
+            _ => newest_first.clone(),
+        };
+        let retained = retained_episode_ids(&visible, subscription);
+        for episode in episodes {
+            let state = state_by_key.get(&(subscription.user_id, episode.id));
+            if state.is_some_and(|s| s.discarded) {
+                continue;
+            }
+            let started = state.is_some_and(|s| !s.played && s.position_ms.unwrap_or(0) > 0);
+            let fetched = state.is_some_and(|s| s.fetched);
+            let kept = retained.contains(&episode.id);
+            if kept || started || fetched {
+                wanted.insert(episode.id);
+            }
+        }
+    }
+    wanted
 }
 
 #[cfg(test)]
@@ -655,5 +1195,294 @@ mod tests {
     #[test]
     fn rejects_non_rss() {
         assert!(parse_feed("<html><body>nope</body></html>").is_err());
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    /// Midday UTC on `day` of December 2025.
+    fn at(day: u32) -> DateTime<FixedOffset> {
+        FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2025, 12, day, 12, 0, 0)
+            .unwrap()
+    }
+
+    /// An Episode `id` published on `published_day` (undated when `None`), first seen on
+    /// `seen_day`, and downloaded when `downloaded`.
+    fn episode(
+        id: i64,
+        published_day: Option<u32>,
+        seen_day: u32,
+        downloaded: bool,
+    ) -> PodcastEpisode {
+        PodcastEpisode {
+            id,
+            feed_id: 1,
+            guid: format!("g{id}"),
+            audio_url: format!("https://x/{id}.mp3"),
+            title: format!("E{id}"),
+            show_notes: None,
+            artwork_url: None,
+            published_at: published_day.map(at),
+            duration_seconds: None,
+            season: None,
+            episode_number: None,
+            link: None,
+            song_id: downloaded.then(|| format!("song-{id}")),
+            first_seen_at: at(seen_day),
+        }
+    }
+
+    /// Five dated Episodes, one per day 1..=5, none downloaded.
+    fn five() -> Vec<PodcastEpisode> {
+        (1..=5)
+            .map(|day| episode(day as i64, Some(day), 20, false))
+            .collect()
+    }
+
+    fn subscription(
+        user_id: i64,
+        retention: &str,
+        rolling_count: Option<i64>,
+        backlog_count: Option<i64>,
+        subscribed_day: u32,
+    ) -> PodcastSubscription {
+        PodcastSubscription {
+            id: user_id * 10,
+            user_id,
+            feed_id: 1,
+            retention: retention.to_string(),
+            rolling_count,
+            backlog_count,
+            paused: false,
+            paused_at: None,
+            subscribed_at: at(subscribed_day),
+        }
+    }
+
+    fn rolling(user_id: i64, count: i64) -> PodcastSubscription {
+        subscription(user_id, "rolling", Some(count), None, 1)
+    }
+
+    fn archive(user_id: i64, backlog: Option<i64>, subscribed_day: u32) -> PodcastSubscription {
+        subscription(user_id, "archive", None, backlog, subscribed_day)
+    }
+
+    fn state(user_id: i64, episode_id: i64) -> EpisodeUserState {
+        EpisodeUserState {
+            user_id,
+            episode_id,
+            discarded: false,
+            fetched: false,
+            played: false,
+            position_ms: None,
+            updated_at: at(1),
+        }
+    }
+
+    fn wanted(
+        episodes: &[PodcastEpisode],
+        subscriptions: &[PodcastSubscription],
+        states: &[EpisodeUserState],
+    ) -> Vec<i64> {
+        let mut ids: Vec<i64> = wanted_episode_ids(episodes, subscriptions, states)
+            .into_iter()
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn rolling_keeps_the_newest_n() {
+        assert_eq!(wanted(&five(), &[rolling(1, 2)], &[]), [4, 5]);
+    }
+
+    #[test]
+    fn archive_keeps_what_came_after_subscribing_plus_the_backlog() {
+        // Subscribed on day 3: days 4 and 5 are new, and a backlog of 1 adds day 3.
+        // Episode 3 is published the moment of subscribing, so it counts as new.
+        let subs = [archive(1, Some(1), 3)];
+        assert_eq!(wanted(&five(), &subs, &[]), [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn backlog_all_keeps_every_older_episode_and_zero_keeps_none() {
+        let all = [archive(1, None, 3)];
+        assert_eq!(wanted(&five(), &all, &[]), [1, 2, 3, 4, 5]);
+        let none = [archive(1, Some(0), 3)];
+        assert_eq!(wanted(&five(), &none, &[]), [3, 4, 5]);
+    }
+
+    #[test]
+    fn undated_episodes_are_ordered_by_when_first_seen() {
+        let mut episodes = five();
+        episodes.push(episode(6, None, 4, false)); // first seen after subscribing on day 3
+        episodes.push(episode(7, None, 1, false)); // first seen before it
+        let subs = [archive(1, Some(0), 3)];
+        assert_eq!(wanted(&episodes, &subs, &[]), [3, 4, 5, 6]);
+        // Rolling orders them the same way: the newest by key is day 5, then first seen day 4.
+        assert_eq!(wanted(&episodes, &[rolling(1, 2)], &[]), [5, 6]);
+    }
+
+    #[test]
+    fn started_episodes_are_protected_until_played_or_discarded() {
+        let mut started = state(1, 1);
+        started.position_ms = Some(5000);
+        assert_eq!(
+            wanted(&five(), &[rolling(1, 1)], &[started.clone()]),
+            [1, 5]
+        );
+
+        started.played = true;
+        assert_eq!(wanted(&five(), &[rolling(1, 1)], &[started.clone()]), [5]);
+
+        started.played = false;
+        started.position_ms = Some(0);
+        assert_eq!(wanted(&five(), &[rolling(1, 1)], &[started.clone()]), [5]);
+
+        started.position_ms = Some(5000);
+        started.discarded = true;
+        assert_eq!(wanted(&five(), &[rolling(1, 1)], &[started]), [5]);
+    }
+
+    #[test]
+    fn fetched_episodes_are_wanted_and_discarded_overrides_everything() {
+        let mut fetched = state(1, 2);
+        fetched.fetched = true;
+        assert_eq!(
+            wanted(&five(), &[rolling(1, 1)], &[fetched.clone()]),
+            [2, 5]
+        );
+
+        // Discarded wins over being fetched and over the Retention.
+        let mut discarded = state(1, 5);
+        discarded.fetched = true;
+        discarded.discarded = true;
+        assert_eq!(
+            wanted(&five(), &[rolling(1, 1)], &[discarded]),
+            Vec::<i64>::new()
+        );
+    }
+
+    #[test]
+    fn two_subscribers_with_different_retention_both_count() {
+        let subs = [rolling(1, 1), archive(2, Some(0), 2)];
+        assert_eq!(wanted(&five(), &subs, &[]), [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_paused_subscriber_keeps_what_it_has_and_wants_nothing_newer() {
+        // Episodes one to three were seen before pausing on day 15; four and five arrive after.
+        let mut episodes: Vec<PodcastEpisode> = (1..=3)
+            .map(|day| episode(day, Some(day as u32), 10, false))
+            .collect();
+        let mut paused = rolling(1, 2);
+        paused.paused = true;
+        paused.paused_at = Some(at(15));
+        assert_eq!(wanted(&episodes, &[paused.clone()], &[]), [2, 3]);
+
+        episodes.push(episode(4, Some(4), 20, false));
+        episodes.push(episode(5, Some(5), 20, false));
+        assert_eq!(wanted(&episodes, &[paused.clone()], &[]), [2, 3]);
+
+        // A paused archive keeps its backlog and does not want what arrived after pausing.
+        let mut paused_archive = archive(1, Some(0), 2);
+        paused_archive.paused = true;
+        paused_archive.paused_at = Some(at(15));
+        assert_eq!(wanted(&episodes, &[paused_archive.clone()], &[]), [2, 3]);
+
+        // Unpaused, the same Subscriptions want the new Episodes.
+        assert_eq!(wanted(&episodes, &[rolling(2, 2)], &[]), [4, 5]);
+        assert_eq!(
+            wanted(&episodes, &[paused, rolling(2, 2)], &[]),
+            [2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn only_subscribers_count_not_other_users_states() {
+        let mut started = state(9, 1);
+        started.position_ms = Some(5000);
+        assert_eq!(wanted(&five(), &[], &[started]), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn an_https_to_http_hop_is_followed_but_not_a_move() {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(!hop_is_permanent(
+            true,
+            &url("https://a.example/f"),
+            &url("http://a.example/f")
+        ));
+        assert!(hop_is_permanent(
+            true,
+            &url("http://a.example/f"),
+            &url("https://a.example/f")
+        ));
+        assert!(hop_is_permanent(
+            true,
+            &url("https://a.example/f"),
+            &url("https://b.example/f")
+        ));
+        assert!(!hop_is_permanent(
+            false,
+            &url("https://a.example/f"),
+            &url("https://b.example/f")
+        ));
+    }
+
+    #[test]
+    fn safe_file_name_removes_path_separators_and_dots() {
+        assert_eq!(safe_file_name("a/b:c?"), "a_b_c_");
+        assert_eq!(safe_file_name("  ..  "), "Untitled");
+        assert_eq!(safe_file_name("..hidden.."), "hidden");
+        assert_eq!(safe_file_name(&"x".repeat(300)).len(), MAX_NAME_BYTES);
+    }
+
+    #[test]
+    fn safe_file_name_cuts_at_a_char_boundary() {
+        // Three bytes per character: 60 characters fit in 180 bytes, and none is split.
+        let name = safe_file_name(&"日本語".repeat(100));
+        assert_eq!(name, "日本語".repeat(20));
+        assert!(name.len() <= MAX_NAME_BYTES);
+        // A four-byte character that would overflow the limit is dropped whole.
+        let emoji = safe_file_name(&format!("{}🎧", "a".repeat(178)));
+        assert_eq!(emoji, "a".repeat(178));
+    }
+
+    #[test]
+    fn audio_extension_comes_from_the_url_or_the_mime_type() {
+        assert_eq!(audio_extension("https://x/a.MP3?t=1", None), Some("mp3"));
+        assert_eq!(
+            audio_extension("https://x/stream", Some("audio/x-m4a")),
+            Some("m4a")
+        );
+        assert_eq!(
+            audio_extension("https://x/a.mkv", Some("video/x-matroska")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn unused_file_names_get_a_number_when_taken() {
+        let dir = std::env::temp_dir().join(format!("podcast-names-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("2025-12-01 Hello.mp3"), b"x")
+            .await
+            .unwrap();
+        let (first, _, _) = create_unused_file(&dir, "2025-12-01 Hello", "mp3")
+            .await
+            .unwrap();
+        let (second, _, _) = create_unused_file(&dir, "2025-12-01 Hello", "mp3")
+            .await
+            .unwrap();
+        assert_eq!(first.file_name().unwrap(), "2025-12-01 Hello (2).mp3");
+        // The first call reserved (2) with its partial file, so the second gets (3).
+        assert_eq!(second.file_name().unwrap(), "2025-12-01 Hello (3).mp3");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

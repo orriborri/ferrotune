@@ -1,12 +1,14 @@
 //! Podcast feeds, their episodes, subscriptions and per-user episode state.
 
+use std::collections::HashMap;
+
 use chrono::Utc;
-use sea_orm::sea_query::{NullOrdering, OnConflict};
+use sea_orm::sea_query::{Expr, NullOrdering, OnConflict};
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, EntityTrait, Order, QueryFilter, QueryOrder, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, JoinType, Order, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, RelationTrait, TransactionTrait,
 };
 
 use crate::db::entity;
@@ -21,9 +23,17 @@ pub use entity::podcast_subscriptions::Model as PodcastSubscription;
 
 use entity::podcast_feeds;
 
-pub async fn list_feeds(database: &Database) -> Result<Vec<PodcastFeed>> {
-    Ok(podcast_feeds::Entity::find()
-        .order_by(podcast_feeds::Column::Id, Order::Asc)
+/// Feeds with at least one unpaused Subscription: the ones the poller checks.
+pub async fn list_checked_feed_ids(database: &Database) -> Result<Vec<i64>> {
+    use entity::podcast_subscriptions::{Column, Entity};
+
+    Ok(Entity::find()
+        .select_only()
+        .column(Column::FeedId)
+        .filter(Column::Paused.eq(false))
+        .distinct()
+        .order_by_asc(Column::FeedId)
+        .into_tuple::<i64>()
         .all(database.conn())
         .await?)
 }
@@ -79,6 +89,18 @@ pub async fn upsert_feed_metadata(
         .ok_or_else(|| Error::Database(format!("feed {url} missing after upsert")))
 }
 
+/// Records a failure without touching `last_checked_at` or the previous outcome.
+pub async fn record_error(database: &Database, id: i64, error: &str) -> Result<()> {
+    podcast_feeds::ActiveModel {
+        id: Set(id),
+        last_error: Set(Some(error.to_string())),
+        ..Default::default()
+    }
+    .update(database.conn())
+    .await?;
+    Ok(())
+}
+
 /// Records the outcome of a check: the time, and the error if it failed.
 pub async fn record_check(database: &Database, id: i64, error: Option<&str>) -> Result<()> {
     podcast_feeds::ActiveModel {
@@ -96,6 +118,17 @@ pub async fn find_feed_by_id(database: &Database, id: i64) -> Result<Option<Podc
     Ok(podcast_feeds::Entity::find_by_id(id)
         .one(database.conn())
         .await?)
+}
+
+pub async fn rename_feed(database: &Database, id: i64, url: &str) -> Result<()> {
+    podcast_feeds::ActiveModel {
+        id: Set(id),
+        url: Set(url.to_string()),
+        ..Default::default()
+    }
+    .update(database.conn())
+    .await?;
+    Ok(())
 }
 
 /// Adds new episodes by (feed, guid) and refreshes the metadata of known ones.
@@ -160,6 +193,32 @@ pub async fn list_episodes(database: &Database, feed_id: i64) -> Result<Vec<Podc
         .await?)
 }
 
+/// Whether any Episode has a Song, which blocks changing the Podcast Library.
+pub async fn any_episode_downloaded(database: &Database) -> Result<bool> {
+    use entity::podcast_episodes::{Column, Entity};
+
+    Ok(Entity::find()
+        .filter(Column::SongId.is_not_null())
+        .one(database.conn())
+        .await?
+        .is_some())
+}
+
+/// A Song's path relative to its music folder, and that folder's id.
+pub async fn find_song_location(
+    database: &Database,
+    song_id: &str,
+) -> Result<Option<(String, Option<i64>)>> {
+    use entity::songs::{Column, Entity};
+
+    Ok(Entity::find_by_id(song_id.to_string())
+        .select_only()
+        .columns([Column::FilePath, Column::MusicFolderId])
+        .into_tuple::<(String, Option<i64>)>()
+        .one(database.conn())
+        .await?)
+}
+
 pub async fn set_episode_song(
     database: &Database,
     episode_id: i64,
@@ -173,6 +232,20 @@ pub async fn set_episode_song(
     .update(database.conn())
     .await?;
     Ok(())
+}
+
+/// Every user's state on the Episodes of a feed.
+pub async fn list_user_states_for_feed(
+    database: &Database,
+    feed_id: i64,
+) -> Result<Vec<EpisodeUserState>> {
+    use entity::podcast_episode_user_states::{Entity, Relation};
+
+    Ok(Entity::find()
+        .join(JoinType::InnerJoin, Relation::PodcastEpisodes.def())
+        .filter(entity::podcast_episodes::Column::FeedId.eq(feed_id))
+        .all(database.conn())
+        .await?)
 }
 
 /// `retention` is `archive` or `rolling`; `backlog_count` of `None` means All.
@@ -198,6 +271,24 @@ pub async fn create_subscription(
     }
     .insert(&txn)
     .await?;
+    // A new Subscription starts clean: discards left by an earlier one must not hold back its backlog.
+    entity::podcast_episode_user_states::Entity::update_many()
+        .col_expr(
+            entity::podcast_episode_user_states::Column::Discarded,
+            Expr::value(false),
+        )
+        .filter(entity::podcast_episode_user_states::Column::UserId.eq(user_id))
+        .filter(
+            entity::podcast_episode_user_states::Column::EpisodeId.in_subquery(
+                entity::podcast_episodes::Entity::find()
+                    .select_only()
+                    .column(entity::podcast_episodes::Column::Id)
+                    .filter(entity::podcast_episodes::Column::FeedId.eq(feed_id))
+                    .into_query(),
+            ),
+        )
+        .exec(&txn)
+        .await?;
     replace_labels(&txn, subscription.id, labels).await?;
     txn.commit().await?;
     Ok(subscription)
@@ -268,11 +359,22 @@ pub async fn update_subscription(
     labels: Option<&[String]>,
 ) -> Result<()> {
     let txn = database.conn().begin().await?;
+    let current = entity::podcast_subscriptions::Entity::find_by_id(id)
+        .one(&txn)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("Podcast subscription {id} not found")))?;
+    // Pausing stamps the time, which decides what the Subscription still keeps; unpausing clears it.
+    let paused_at = match paused {
+        Some(true) if !current.paused => Set(Some(Utc::now().fixed_offset())),
+        Some(false) => Set(None),
+        _ => NotSet,
+    };
     entity::podcast_subscriptions::ActiveModel {
         id: Set(id),
         retention: Set(retention.to_string()),
         rolling_count: Set(rolling_count),
         paused: paused.map_or(NotSet, Set),
+        paused_at,
         ..Default::default()
     }
     .update(&txn)
@@ -356,6 +458,176 @@ pub async fn unsubscribe(database: &Database, subscription: &PodcastSubscription
         .await?;
     txn.commit().await?;
     Ok(())
+}
+
+// shortcut: a user controlling a feed can point new-feed-url at another show's URL and have their Episodes merged into it; acceptable for trusted users, restrict merges to matching guids if untrusted users get access
+/// Folds feed `from` into feed `into`, then deletes `from`, in one transaction.
+/// Episodes match by guid: a duplicate keeps `into`'s row, takes `from`'s Song
+/// when it has none, and takes the states `into` lacks. Subscriptions match by
+/// user: one is kept with the more generous Retention, the union of labels,
+/// paused only if both were, and the earlier `subscribed_at`. Returns the Songs
+/// of duplicates that lost their episode, for the caller to remove.
+pub async fn merge_feed(database: &Database, from: i64, into: i64) -> Result<Vec<String>> {
+    use entity::podcast_episode_user_states as states;
+    use entity::podcast_episodes::{Column as EpisodeColumn, Entity as Episodes};
+    use entity::podcast_subscription_labels as labels;
+    use entity::podcast_subscriptions::{Column as SubscriptionColumn, Entity as Subscriptions};
+
+    let txn = database.conn().begin().await?;
+    let mut targets: HashMap<String, PodcastEpisode> = Episodes::find()
+        .filter(EpisodeColumn::FeedId.eq(into))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|episode| (episode.guid.clone(), episode))
+        .collect();
+    let mut orphaned_songs = Vec::new();
+    for episode in Episodes::find()
+        .filter(EpisodeColumn::FeedId.eq(from))
+        .all(&txn)
+        .await?
+    {
+        let Some(target) = targets.remove(&episode.guid) else {
+            entity::podcast_episodes::ActiveModel {
+                id: Set(episode.id),
+                feed_id: Set(into),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+            continue;
+        };
+        for state in states::Entity::find()
+            .filter(states::Column::EpisodeId.eq(episode.id))
+            .all(&txn)
+            .await?
+        {
+            let target_has_state = states::Entity::find_by_id((state.user_id, target.id))
+                .one(&txn)
+                .await?
+                .is_some();
+            if !target_has_state {
+                let mut moved = state.into_active_model();
+                moved.episode_id = Set(target.id);
+                moved.insert(&txn).await?;
+            }
+        }
+        let song_id = match (episode.song_id, &target.song_id) {
+            (Some(song_id), None) => Set(Some(song_id)),
+            (Some(song_id), Some(_)) => {
+                orphaned_songs.push(song_id);
+                NotSet
+            }
+            (None, _) => NotSet,
+        };
+        // The earlier first sighting survives, so the merged Episode keeps its place in the order.
+        entity::podcast_episodes::ActiveModel {
+            id: Set(target.id),
+            song_id,
+            first_seen_at: Set(target.first_seen_at.min(episode.first_seen_at)),
+            ..Default::default()
+        }
+        .update(&txn)
+        .await?;
+    }
+
+    let mut kept_subscriptions: HashMap<i64, PodcastSubscription> = Subscriptions::find()
+        .filter(SubscriptionColumn::FeedId.eq(into))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|subscription| (subscription.user_id, subscription))
+        .collect();
+    for subscription in Subscriptions::find()
+        .filter(SubscriptionColumn::FeedId.eq(from))
+        .all(&txn)
+        .await?
+    {
+        let Some(kept) = kept_subscriptions.remove(&subscription.user_id) else {
+            entity::podcast_subscriptions::ActiveModel {
+                id: Set(subscription.id),
+                feed_id: Set(into),
+                ..Default::default()
+            }
+            .update(&txn)
+            .await?;
+            continue;
+        };
+        let (retention, rolling_count) = more_generous(
+            (&kept.retention, kept.rolling_count),
+            (&subscription.retention, subscription.rolling_count),
+        );
+        let mut all_labels = Vec::new();
+        for id in [kept.id, subscription.id] {
+            all_labels.extend(
+                labels::Entity::find()
+                    .select_only()
+                    .column(labels::Column::Label)
+                    .filter(labels::Column::SubscriptionId.eq(id))
+                    .into_tuple::<String>()
+                    .all(&txn)
+                    .await?,
+            );
+        }
+        let both_paused = kept.paused && subscription.paused;
+        let paused_at = match (kept.paused_at, subscription.paused_at) {
+            (Some(a), Some(b)) if both_paused => Some(a.max(b)),
+            _ => None,
+        };
+        entity::podcast_subscriptions::ActiveModel {
+            id: Set(kept.id),
+            retention: Set(retention),
+            rolling_count: Set(rolling_count),
+            backlog_count: Set(more_generous_backlog(
+                kept.backlog_count,
+                subscription.backlog_count,
+            )),
+            paused: Set(both_paused),
+            paused_at: Set(paused_at),
+            subscribed_at: Set(kept.subscribed_at.min(subscription.subscribed_at)),
+            ..Default::default()
+        }
+        .update(&txn)
+        .await?;
+        replace_labels(&txn, kept.id, &dedupe_labels(all_labels)).await?;
+        Subscriptions::delete_by_id(subscription.id)
+            .exec(&txn)
+            .await?;
+    }
+
+    podcast_feeds::Entity::delete_by_id(from).exec(&txn).await?;
+    txn.commit().await?;
+    Ok(orphaned_songs)
+}
+
+/// The more generous of two Retentions: Archive beats Rolling, and a larger N
+/// beats a smaller one.
+fn more_generous(a: (&str, Option<i64>), b: (&str, Option<i64>)) -> (String, Option<i64>) {
+    let rank = |(retention, count): (&str, Option<i64>)| {
+        if retention == "rolling" {
+            (1, count.unwrap_or(0))
+        } else {
+            (2, 0)
+        }
+    };
+    let winner = if rank(b) > rank(a) { b } else { a };
+    (winner.0.to_string(), winner.1)
+}
+
+/// The more generous backlog: All (`None`) wins, else the larger count.
+fn more_generous_backlog(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    }
+}
+
+fn dedupe_labels(labels: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    labels
+        .into_iter()
+        .filter(|label| seen.insert(label.clone()))
+        .collect()
 }
 
 pub async fn get_episode_state(
@@ -533,5 +805,38 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::{more_generous, more_generous_backlog};
+
+    #[test]
+    fn merged_backlog_is_the_more_generous_one() {
+        assert_eq!(more_generous_backlog(None, Some(3)), None);
+        assert_eq!(more_generous_backlog(Some(2), None), None);
+        assert_eq!(more_generous_backlog(Some(2), Some(5)), Some(5));
+        assert_eq!(more_generous_backlog(Some(0), Some(0)), Some(0));
+    }
+
+    #[test]
+    fn merged_retention_is_the_more_generous_one() {
+        assert_eq!(
+            more_generous(("rolling", Some(5)), ("archive", None)),
+            ("archive".to_string(), None)
+        );
+        assert_eq!(
+            more_generous(("archive", None), ("rolling", Some(5))),
+            ("archive".to_string(), None)
+        );
+        assert_eq!(
+            more_generous(("rolling", Some(2)), ("rolling", Some(7))),
+            ("rolling".to_string(), Some(7))
+        );
+        assert_eq!(
+            more_generous(("rolling", Some(7)), ("rolling", Some(2))),
+            ("rolling".to_string(), Some(7))
+        );
     }
 }
