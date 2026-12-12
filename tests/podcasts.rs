@@ -1352,3 +1352,614 @@ fn a_chain_with_a_temporary_hop_is_not_a_move() {
     assert_eq!(created["url"], feeds.url("/old.xml"));
     let _ = std::fs::remove_dir_all(&library);
 }
+
+/// The episodes a subscription lists with the default filter, newest first.
+fn episodes_of(api: &Api, subscription: i64) -> Value {
+    let response = api.get(&format!("podcasts/subscriptions/{subscription}/episodes"));
+    assert_eq!(response.status(), 200);
+    response.json().unwrap()
+}
+
+/// The view of the episode titled `title` in a listing.
+fn episode_titled<'a>(listing: &'a Value, title: &str) -> &'a Value {
+    listing["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|episode| episode["title"] == title)
+        .unwrap_or_else(|| panic!("no episode {title} in {listing}"))
+}
+
+/// Subscribes `api` to the feed at `path` and checks it, returning the subscription id.
+fn subscribe_and_check(api: &Api, url: &str, retention: &str, rolling_count: Option<i64>) -> i64 {
+    let mut body = json!({ "url": url, "retention": retention });
+    if let Some(count) = rolling_count {
+        body["rollingCount"] = json!(count);
+    }
+    let subscription = api
+        .post("podcasts/subscriptions", body)
+        .json::<Value>()
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    check_now(api, subscription);
+    subscription
+}
+
+#[test]
+fn episodes_list_a_song_only_to_users_who_want_it() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "list-wanted");
+    admin.create_user("archive-listener");
+    let listener = admin.as_user("archive-listener");
+    let url = feeds.url("/feed.xml");
+
+    let archive = subscribe_and_check(&listener, &url, "archive", None);
+    let rolling = subscribe_and_check(&admin, &url, "rolling", Some(1));
+
+    // The rolling user keeps only Two; One is someone else's copy, so it reads as not downloaded.
+    let listing = episodes_of(&admin, rolling);
+    assert_eq!(listing["total"], 2);
+    let two = episode_titled(&listing, "Episode Two");
+    let one = episode_titled(&listing, "Episode One");
+    assert!(one["songId"].is_null());
+    assert_eq!(one["fetched"], false);
+    assert_eq!(one["discarded"], false);
+    assert!(two["songId"].is_string());
+    assert_eq!(
+        listing["episodes"][0]["title"], "Episode Two",
+        "newest first"
+    );
+
+    let listing = episodes_of(&listener, archive);
+    assert!(episode_titled(&listing, "Episode One")["songId"].is_string());
+    assert!(episode_titled(&listing, "Episode Two")["songId"].is_string());
+
+    let page: Value = admin
+        .get(&format!(
+            "podcasts/subscriptions/{rolling}/episodes?limit=1&offset=1"
+        ))
+        .json()
+        .unwrap();
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["episodes"][0]["title"], "Episode One");
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn fetch_is_instant_when_the_file_exists_and_lifts_the_callers_discard() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "fetch");
+    admin.create_user("archive-listener");
+    let listener = admin.as_user("archive-listener");
+    let url = feeds.url("/feed.xml");
+    subscribe_and_check(&listener, &url, "archive", None);
+    let rolling = subscribe_and_check(&admin, &url, "rolling", Some(1));
+    assert_eq!(audio_file_count(&library.join("Test Show")), 2);
+
+    let one = episode_titled(&episodes_of(&admin, rolling), "Episode One")["id"]
+        .as_i64()
+        .unwrap();
+    let fetched = admin.post(&format!("podcasts/episodes/{one}/fetch"), json!({}));
+    assert_eq!(fetched.status(), 200);
+    let fetched: Value = fetched.json().unwrap();
+    assert!(fetched["songId"].is_string(), "{fetched}");
+    assert_eq!(fetched["fetched"], true);
+    // The copy existed, so nothing was downloaded again.
+    assert_eq!(audio_file_count(&library.join("Test Show")), 2);
+
+    // Discard hides it, then fetching lifts the caller's own discard.
+    assert_eq!(
+        admin
+            .post(&format!("podcasts/episodes/{one}/discard"), json!({}))
+            .status(),
+        204
+    );
+    assert_eq!(episodes_of(&admin, rolling)["total"], 1);
+    let hidden = episode_titled(
+        &admin
+            .get(&format!(
+                "podcasts/subscriptions/{rolling}/episodes?includeDiscarded=true"
+            ))
+            .json()
+            .unwrap(),
+        "Episode One",
+    )
+    .clone();
+    assert_eq!(hidden["discarded"], true);
+    assert_eq!(hidden["fetched"], false);
+    assert!(hidden["songId"].is_null());
+
+    let refetched: Value = admin
+        .post(&format!("podcasts/episodes/{one}/fetch"), json!({}))
+        .json()
+        .unwrap();
+    assert_eq!(refetched["discarded"], false);
+    assert!(refetched["songId"].is_string());
+    assert_eq!(episodes_of(&admin, rolling)["total"], 2);
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn discarding_the_last_wanted_copy_deletes_its_file() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "discard");
+    let archive = subscribe_and_check(&admin, &feeds.url("/feed.xml"), "archive", None);
+    assert_eq!(audio_file_count(&library.join("Test Show")), 2);
+
+    let two = episode_titled(&episodes_of(&admin, archive), "Episode Two")["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        admin
+            .post(&format!("podcasts/episodes/{two}/discard"), json!({}))
+            .status(),
+        204
+    );
+    eventually(|| !show_file(&library, "2025-12-02 Episode Two.mp3").exists());
+    assert!(show_file(&library, "2025-12-01 Episode One.mp3").exists());
+    assert_eq!(
+        sql_scalar(
+            &server,
+            &format!("SELECT COUNT(*) FROM podcast_episodes WHERE id = {two} AND song_id IS NULL")
+        ),
+        Some(1)
+    );
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+/// A feed of one timed episode (120 seconds) and one with no duration.
+fn timed_show(base: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Timed Show</title>
+    <item><title>Timed</title><pubDate>01 Dec 2025 10:00:00 GMT</pubDate><itunes:duration>120</itunes:duration><enclosure url="{base}/episode-1.mp3" type="audio/mpeg" length="1"/></item>
+    <item><title>Untimed</title><pubDate>02 Dec 2025 10:00:00 GMT</pubDate><enclosure url="{base}/episode-2.mp3" type="audio/mpeg" length="1"/></item>
+  </channel>
+</rss>"#
+    )
+}
+
+/// The id of the episode titled `title` in the caller's listing of a subscription.
+fn episode_id(api: &Api, subscription: i64, title: &str) -> i64 {
+    episode_titled(&episodes_of(api, subscription), title)["id"]
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn progress_marks_played_near_the_end_and_played_keeps_the_position() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "progress");
+    feeds.publish("/timed.xml", timed_show(&feeds.base));
+    let subscription = admin
+        .post(
+            "podcasts/subscriptions",
+            json!({ "url": feeds.url("/timed.xml"), "retention": "archive" }),
+        )
+        .json::<Value>()
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let timed = episode_id(&admin, subscription, "Timed");
+    let untimed = episode_id(&admin, subscription, "Untimed");
+
+    let saved: Value = admin
+        .put(
+            &format!("podcasts/episodes/{timed}/progress"),
+            json!({ "positionMs": 10_000 }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(saved["started"], true);
+    assert_eq!(saved["played"], false);
+
+    // 90 seconds of 120 is within the last 30 seconds.
+    let near_end: Value = admin
+        .put(
+            &format!("podcasts/episodes/{timed}/progress"),
+            json!({ "positionMs": 90_000 }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(near_end["played"], true);
+    assert_eq!(near_end["started"], false);
+    assert_eq!(near_end["positionMs"], 90_000);
+
+    // Without a known duration, no position counts as the end.
+    let untimed_view: Value = admin
+        .put(
+            &format!("podcasts/episodes/{untimed}/progress"),
+            json!({ "positionMs": 999_000_000 }),
+        )
+        .json()
+        .unwrap();
+    // The feed gives no length, so the Song's length decides: this is past its end.
+    assert_eq!(untimed_view["played"], true);
+    assert_eq!(untimed_view["started"], false);
+
+    // Unmarking keeps the position, and marking keeps it too.
+    let unmarked: Value = admin
+        .put(
+            &format!("podcasts/episodes/{timed}/played"),
+            json!({ "played": false }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(unmarked["played"], false);
+    assert_eq!(unmarked["positionMs"], 90_000);
+    assert_eq!(unmarked["started"], true);
+    let marked: Value = admin
+        .put(
+            &format!("podcasts/episodes/{timed}/played"),
+            json!({ "played": true }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(marked["played"], true);
+    assert_eq!(marked["positionMs"], 90_000);
+
+    assert_eq!(
+        admin
+            .put(
+                &format!("podcasts/episodes/{timed}/progress"),
+                json!({ "positionMs": -1 })
+            )
+            .status(),
+        400
+    );
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn progress_and_played_never_undo_a_discard() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "discard-state");
+    feeds.publish("/timed.xml", timed_show(&feeds.base));
+    let subscription = admin
+        .post(
+            "podcasts/subscriptions",
+            json!({ "url": feeds.url("/timed.xml"), "retention": "archive" }),
+        )
+        .json::<Value>()
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let timed = episode_id(&admin, subscription, "Timed");
+    admin.post(&format!("podcasts/episodes/{timed}/discard"), json!({}));
+
+    let saved: Value = admin
+        .put(
+            &format!("podcasts/episodes/{timed}/progress"),
+            json!({ "positionMs": 90_000 }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(saved["discarded"], true);
+    let played: Value = admin
+        .put(
+            &format!("podcasts/episodes/{timed}/played"),
+            json!({ "played": true }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(played["discarded"], true);
+    assert_eq!(played["positionMs"], 90_000);
+    assert_eq!(episodes_of(&admin, subscription)["total"], 1);
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn episode_endpoints_read_as_missing_without_a_subscription() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "non-subscriber");
+    admin.create_user("stranger");
+    let stranger = admin.as_user("stranger");
+    let subscription = subscribe_and_check(&admin, &feeds.url("/feed.xml"), "archive", None);
+    let one = episode_id(&admin, subscription, "Episode One");
+    let song_id = episode_titled(&episodes_of(&admin, subscription), "Episode One")["songId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        stranger
+            .get(&format!("podcasts/subscriptions/{subscription}/episodes"))
+            .status(),
+        404
+    );
+    assert_eq!(
+        stranger
+            .post(&format!("podcasts/episodes/{one}/fetch"), json!({}))
+            .status(),
+        404
+    );
+    assert_eq!(
+        stranger
+            .post(&format!("podcasts/episodes/{one}/discard"), json!({}))
+            .status(),
+        404
+    );
+    assert_eq!(
+        stranger
+            .put(
+                &format!("podcasts/episodes/{one}/progress"),
+                json!({ "positionMs": 5 })
+            )
+            .status(),
+        404
+    );
+    assert_eq!(
+        stranger
+            .put(
+                &format!("podcasts/episodes/{one}/played"),
+                json!({ "played": true })
+            )
+            .status(),
+        404
+    );
+    assert_eq!(
+        stranger
+            .get(&format!("podcasts/songs/{song_id}/episode"))
+            .status(),
+        404
+    );
+    assert_eq!(
+        admin
+            .post("podcasts/episodes/999999/fetch", json!({}))
+            .status(),
+        404
+    );
+
+    // The subscriber gets the Episode for its Song; a paused subscription still counts.
+    let song: Value = admin
+        .get(&format!("podcasts/songs/{song_id}/episode"))
+        .json()
+        .unwrap();
+    assert_eq!(song["id"], one);
+    admin.patch(
+        &format!("podcasts/subscriptions/{subscription}"),
+        json!({ "paused": true }),
+    );
+    assert_eq!(
+        admin
+            .put(
+                &format!("podcasts/episodes/{one}/progress"),
+                json!({ "positionMs": 5 })
+            )
+            .status(),
+        200
+    );
+    assert_eq!(
+        admin
+            .get(&format!("podcasts/songs/{song_id}/episode"))
+            .status(),
+        200
+    );
+    assert_eq!(
+        admin.get("podcasts/songs/no-such-song/episode").status(),
+        404
+    );
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn fetch_downloads_an_older_episode_and_keeps_it_through_a_check() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "fetch-download");
+    let rolling = subscribe_and_check(&admin, &feeds.url("/feed.xml"), "rolling", Some(1));
+    assert_eq!(audio_file_count(&library.join("Test Show")), 1);
+
+    let one = episode_id(&admin, rolling, "Episode One");
+    let fetched = admin.post(&format!("podcasts/episodes/{one}/fetch"), json!({}));
+    assert_eq!(fetched.status(), 200);
+    let fetched: Value = fetched.json().unwrap();
+    assert!(fetched["songId"].is_string(), "{fetched}");
+    assert_eq!(audio_file_count(&library.join("Test Show")), 2);
+
+    // The fetched copy is Wanted, so a check keeps it.
+    check_now(&admin, rolling);
+    assert_eq!(audio_file_count(&library.join("Test Show")), 2);
+    assert!(episode_titled(&episodes_of(&admin, rolling), "Episode One")["songId"].is_string());
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn fetch_works_on_a_paused_subscription() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "fetch-paused");
+    let rolling = subscribe_and_check(&admin, &feeds.url("/feed.xml"), "rolling", Some(1));
+    assert_eq!(
+        admin
+            .patch(
+                &format!("podcasts/subscriptions/{rolling}"),
+                json!({ "paused": true })
+            )
+            .status(),
+        200
+    );
+
+    let one = episode_id(&admin, rolling, "Episode One");
+    let fetched: Value = admin
+        .post(&format!("podcasts/episodes/{one}/fetch"), json!({}))
+        .json()
+        .unwrap();
+    assert!(fetched["songId"].is_string(), "{fetched}");
+    assert_eq!(audio_file_count(&library.join("Test Show")), 2);
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn marking_a_started_episode_played_deletes_it_once_it_leaves_retention() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "played-deletes");
+    feeds.publish("/timed.xml", timed_show(&feeds.base));
+    let url = feeds.url("/timed.xml");
+    admin.create_user("archive-listener");
+    let listener = admin.as_user("archive-listener");
+    // The archive listener downloads both episodes, so the file outlives the rolling user's retention.
+    let archive = subscribe_and_check(&listener, &url, "archive", None);
+    let rolling = subscribe_and_check(&admin, &url, "rolling", Some(1));
+    let timed = episode_id(&admin, rolling, "Timed");
+    let timed_file = library.join("Timed Show").join("2025-12-01 Timed.mp3");
+    assert!(timed_file.exists());
+    assert_eq!(
+        admin
+            .put(
+                &format!("podcasts/episodes/{timed}/progress"),
+                json!({ "positionMs": 10_000 })
+            )
+            .status(),
+        200
+    );
+
+    // Timed is out of the rolling Retention but Started, and the archive copy goes too.
+    assert_eq!(
+        listener
+            .delete(&format!("podcasts/subscriptions/{archive}"))
+            .status(),
+        204
+    );
+    check_now(&admin, rolling);
+    assert!(timed_file.exists());
+
+    // Playing it ends the Started state, and nobody wants the file any more.
+    assert_eq!(
+        admin
+            .put(
+                &format!("podcasts/episodes/{timed}/played"),
+                json!({ "played": true })
+            )
+            .status(),
+        200
+    );
+    eventually(|| !timed_file.exists());
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn a_failed_download_is_a_bad_gateway_naming_the_failure() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "fetch-fails");
+    // The enclosure is not served, so the download gets a 404.
+    feeds.publish(
+        "/broken.xml",
+        show_xml(&feeds.base, "Broken Show", &[("Missing", 1, "/gone")], None),
+    );
+    let subscription = admin
+        .post(
+            "podcasts/subscriptions",
+            json!({ "url": feeds.url("/broken.xml"), "retention": "rolling", "rollingCount": 1 }),
+        )
+        .json::<Value>()
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let missing = episode_id(&admin, subscription, "Missing");
+    let response = admin.post(&format!("podcasts/episodes/{missing}/fetch"), json!({}));
+    assert_eq!(response.status(), 502);
+    let body = response.text().unwrap();
+    assert!(body.contains("Download failed"), "{body}");
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn every_missing_episode_answers_with_the_same_404() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "same-404");
+    admin.create_user("stranger");
+    let stranger = admin.as_user("stranger");
+    let subscription = subscribe_and_check(&admin, &feeds.url("/feed.xml"), "archive", None);
+    let one = episode_id(&admin, subscription, "Episode One");
+    let song_id = episode_titled(&episodes_of(&admin, subscription), "Episode One")["songId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let unknown_episode = admin
+        .post("podcasts/episodes/999999/fetch", json!({}))
+        .text()
+        .unwrap();
+    let not_subscribed = [
+        stranger
+            .post(&format!("podcasts/episodes/{one}/fetch"), json!({}))
+            .text(),
+        stranger
+            .post(&format!("podcasts/episodes/{one}/discard"), json!({}))
+            .text(),
+        stranger
+            .put(
+                &format!("podcasts/episodes/{one}/played"),
+                json!({ "played": true }),
+            )
+            .text(),
+        stranger
+            .get(&format!("podcasts/songs/{song_id}/episode"))
+            .text(),
+    ];
+    let no_song = admin.get("podcasts/songs/no-such-song/episode").text();
+    for body in not_subscribed.into_iter().chain([no_song]) {
+        assert_eq!(body.unwrap(), unknown_episode);
+    }
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn a_feed_without_a_length_takes_the_songs_length() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "song-length");
+    let archive = subscribe_and_check(&admin, &feeds.url("/feed.xml"), "archive", None);
+    let one = episode_id(&admin, archive, "Episode One");
+    // The feed has no itunes:duration, so the downloaded Song's length (seconds) decides.
+    let seconds = sql_scalar(
+        &server,
+        "SELECT duration FROM songs WHERE file_path = 'Test Show/2025-12-01 Episode One.mp3'",
+    )
+    .expect("the episode is downloaded");
+    assert!(seconds > 0, "the fixture has a length");
+
+    let at_start: Value = admin
+        .put(
+            &format!("podcasts/episodes/{one}/progress"),
+            json!({ "positionMs": 0 }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(at_start["played"], false, "{at_start}");
+
+    let at_end: Value = admin
+        .put(
+            &format!("podcasts/episodes/{one}/progress"),
+            json!({ "positionMs": seconds * 1000 }),
+        )
+        .json()
+        .unwrap();
+    assert_eq!(at_end["played"], true, "{at_end}");
+    let _ = std::fs::remove_dir_all(&library);
+}

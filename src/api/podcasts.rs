@@ -5,10 +5,13 @@
 use crate::api::auth::FerrotuneAuthenticatedUser as AuthenticatedUser;
 use crate::api::server_config::podcast_library_folder;
 use crate::api::AppState;
-use crate::db::repo::podcasts::{self, PodcastFeed, PodcastSubscription};
+use crate::db::repo::podcasts::{
+    self, EpisodeStateChange, EpisodeUserState, PodcastEpisode, PodcastFeed, PodcastSubscription,
+};
 use crate::db::repo::users as users_repo;
 use crate::db::Database;
 use crate::error::{Error, FerrotuneApiResult};
+use axum::extract::Query;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -17,6 +20,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::sync::Arc;
 use ts_rs::TS;
 
@@ -327,6 +332,342 @@ pub async fn delete_subscription(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// One Episode as the caller sees it. `songId` is set only while the caller
+/// Wants the Episode, so someone else's copy reads as not downloaded.
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct PodcastEpisodeView {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub title: String,
+    pub show_notes: Option<String>,
+    pub artwork_url: Option<String>,
+    #[ts(type = "string | null")]
+    pub published_at: Option<DateTime<Utc>>,
+    #[ts(type = "number | null")]
+    pub duration_seconds: Option<i64>,
+    #[ts(type = "number | null")]
+    pub season: Option<i64>,
+    #[ts(type = "number | null")]
+    pub episode_number: Option<i64>,
+    pub link: Option<String>,
+    pub song_id: Option<String>,
+    pub started: bool,
+    pub played: bool,
+    #[ts(type = "number")]
+    pub position_ms: i64,
+    pub discarded: bool,
+    pub fetched: bool,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct PodcastEpisodesResponse {
+    pub episodes: Vec<PodcastEpisodeView>,
+    /// Episodes matching the filter, before `limit` and `offset`.
+    #[ts(type = "number")]
+    pub total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPodcastEpisodesParams {
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+    pub include_discarded: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct SavePodcastProgressRequest {
+    #[ts(type = "number")]
+    pub position_ms: i64,
+}
+
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct SetPodcastPlayedRequest {
+    pub played: bool,
+}
+
+/// The 404 for an Episode the caller cannot see, and for one that does not
+/// exist: the same text, so ids cannot be probed.
+const EPISODE_NOT_FOUND: &str = "Podcast episode not found";
+
+/// Whether a position is within the last 30 seconds of an Episode of this
+/// length (GLOSSARY "Played"). Unknown or zero lengths never count as reached,
+/// and nothing counts as listened to at position 0.
+fn reaches_end(position_ms: i64, duration_ms: Option<i64>) -> bool {
+    position_ms > 0
+        && duration_ms.is_some_and(|duration| duration > 0 && position_ms >= duration - 30_000)
+}
+
+/// The caller's Subscription to a Feed, Paused included. Other users' read as missing.
+async fn find_feed_subscription(
+    database: &Database,
+    user: &AuthenticatedUser,
+    feed_id: i64,
+) -> FerrotuneApiResult<PodcastSubscription> {
+    podcasts::find_subscription(database, user.user_id, feed_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(EPISODE_NOT_FOUND.to_string()).into())
+}
+
+/// An Episode and the caller's Subscription to its Feed. Without the
+/// Subscription the Episode reads as missing.
+async fn find_own_episode(
+    database: &Database,
+    user: &AuthenticatedUser,
+    id: i64,
+) -> FerrotuneApiResult<(PodcastEpisode, PodcastSubscription)> {
+    let episode = podcasts::find_episode_by_id(database, id)
+        .await?
+        .ok_or_else(|| Error::NotFound(EPISODE_NOT_FOUND.to_string()))?;
+    let subscription = find_feed_subscription(database, user, episode.feed_id).await?;
+    Ok((episode, subscription))
+}
+
+/// Every Episode of the subscription's Feed as its user sees it, newest first.
+/// Wanted is decided by the same rule the downloads follow.
+async fn episode_views(
+    database: &Database,
+    subscription: &PodcastSubscription,
+) -> FerrotuneApiResult<Vec<PodcastEpisodeView>> {
+    let mut episodes = podcasts::list_episodes(database, subscription.feed_id).await?;
+    episodes.sort_by_key(|episode| Reverse((crate::podcasts::order_key(episode), episode.id)));
+    let states = podcasts::list_user_states_for_feed(database, subscription.feed_id).await?;
+    let wanted =
+        crate::podcasts::wanted_episode_ids(&episodes, std::slice::from_ref(subscription), &states);
+    let own: HashMap<i64, &EpisodeUserState> = states
+        .iter()
+        .filter(|state| state.user_id == subscription.user_id)
+        .map(|state| (state.episode_id, state))
+        .collect();
+
+    Ok(episodes
+        .into_iter()
+        .map(|episode| {
+            let state = own.get(&episode.id).copied();
+            let position_ms = state.and_then(|s| s.position_ms).unwrap_or(0);
+            let played = state.is_some_and(|s| s.played);
+            let is_wanted = wanted.contains(&episode.id);
+            PodcastEpisodeView {
+                id: episode.id,
+                title: episode.title,
+                show_notes: episode.show_notes,
+                artwork_url: episode.artwork_url,
+                published_at: episode.published_at.map(|at| at.with_timezone(&Utc)),
+                duration_seconds: episode.duration_seconds,
+                season: episode.season,
+                episode_number: episode.episode_number,
+                link: episode.link,
+                song_id: if is_wanted { episode.song_id } else { None },
+                started: !played && position_ms > 0,
+                played,
+                position_ms,
+                discarded: state.is_some_and(|s| s.discarded),
+                fetched: state.is_some_and(|s| s.fetched),
+            }
+        })
+        .collect())
+}
+
+/// One Episode's view for its subscriber.
+async fn episode_view(
+    database: &Database,
+    subscription: &PodcastSubscription,
+    episode_id: i64,
+) -> FerrotuneApiResult<PodcastEpisodeView> {
+    episode_views(database, subscription)
+        .await?
+        .into_iter()
+        .find(|view| view.id == episode_id)
+        .ok_or_else(|| Error::NotFound(EPISODE_NOT_FOUND.to_string()).into())
+}
+
+/// GET /api/podcasts/subscriptions/{id}/episodes - Newest first. Discarded
+/// Episodes are left out unless `includeDiscarded` is set.
+pub async fn list_episodes(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Query(params): Query<ListPodcastEpisodesParams>,
+) -> FerrotuneApiResult<Json<PodcastEpisodesResponse>> {
+    let database = &state.database;
+    let subscription = find_own_subscription(database, &user, id).await?;
+    let include_discarded = params.include_discarded.unwrap_or(false);
+    let visible: Vec<PodcastEpisodeView> = episode_views(database, &subscription)
+        .await?
+        .into_iter()
+        .filter(|episode| include_discarded || !episode.discarded)
+        .collect();
+    let total = visible.len() as i64;
+    let episodes = visible
+        .into_iter()
+        .skip(params.offset.unwrap_or(0) as usize)
+        .take(params.limit.unwrap_or(50).min(500) as usize)
+        .collect();
+    Ok(Json(PodcastEpisodesResponse { episodes, total }))
+}
+
+/// POST /api/podcasts/episodes/{id}/fetch - Lifts the caller's own Discard and
+/// downloads the Episode now unless a copy exists. Returns once it is there.
+pub async fn fetch_episode(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> FerrotuneApiResult<Json<PodcastEpisodeView>> {
+    require_podcast_library(&state, &user).await?;
+    let database = &state.database;
+    let (episode, subscription) = find_own_episode(database, &user, id).await?;
+    podcasts::update_episode_state(
+        database,
+        user.user_id,
+        episode.id,
+        EpisodeStateChange {
+            fetched: Some(true),
+            discarded: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    if episode.song_id.is_some() {
+        // A copy exists, so there is nothing to wait for.
+        crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
+    } else {
+        let http = crate::podcasts::http_client();
+        let failure = match crate::podcasts::reconcile_feed(database, &http, episode.feed_id).await
+        {
+            Ok(()) => "the Episode was not stored".to_string(),
+            Err(error) => error,
+        };
+        let still_missing = podcasts::find_episode_by_id(database, episode.id)
+            .await?
+            .is_some_and(|episode| episode.song_id.is_none());
+        if still_missing {
+            // The detail can name other Episodes or server paths, so it stays in the log.
+            tracing::warn!("Podcast episode {} download failed: {failure}", episode.id);
+            return Err(Error::BadGateway("Download failed".to_string()).into());
+        }
+    }
+    Ok(Json(
+        episode_view(database, &subscription, episode.id).await?,
+    ))
+}
+
+/// POST /api/podcasts/episodes/{id}/discard - Hides the Episode from the caller
+/// and drops their fetch. The file goes once no subscriber Wants it.
+pub async fn discard_episode(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> FerrotuneApiResult<StatusCode> {
+    let database = &state.database;
+    let (episode, _) = find_own_episode(database, &user, id).await?;
+    podcasts::update_episode_state(
+        database,
+        user.user_id,
+        episode.id,
+        EpisodeStateChange {
+            discarded: Some(true),
+            fetched: Some(false),
+            ..Default::default()
+        },
+    )
+    .await?;
+    crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// PUT /api/podcasts/episodes/{id}/progress - Saves the resume position. Marks
+/// the Episode played when the position is within its last 30 seconds.
+pub async fn save_progress(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(request): Json<SavePodcastProgressRequest>,
+) -> FerrotuneApiResult<Json<PodcastEpisodeView>> {
+    let database = &state.database;
+    let (episode, subscription) = find_own_episode(database, &user, id).await?;
+    if request.position_ms < 0 {
+        return Err(Error::InvalidRequest("positionMs must be 0 or more".to_string()).into());
+    }
+    // The Song's length counts when the feed gave none.
+    let duration_seconds = match (episode.duration_seconds, &episode.song_id) {
+        (Some(seconds), _) => Some(seconds),
+        (None, Some(song_id)) => podcasts::find_song_duration_seconds(database, song_id).await?,
+        (None, None) => None,
+    };
+    let duration_ms = duration_seconds.map(|seconds| seconds.saturating_mul(1000));
+    let played = reaches_end(request.position_ms, duration_ms).then_some(true);
+    podcasts::update_episode_state(
+        database,
+        user.user_id,
+        episode.id,
+        EpisodeStateChange {
+            position_ms: Some(request.position_ms),
+            played,
+            ..Default::default()
+        },
+    )
+    .await?;
+    if played.is_some() {
+        // A played Episode is no longer Started, so its file may now be unwanted.
+        crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
+    }
+    Ok(Json(
+        episode_view(database, &subscription, episode.id).await?,
+    ))
+}
+
+/// PUT /api/podcasts/episodes/{id}/played - Marks or unmarks the Episode as
+/// played. The resume position stays.
+pub async fn set_played(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(request): Json<SetPodcastPlayedRequest>,
+) -> FerrotuneApiResult<Json<PodcastEpisodeView>> {
+    let database = &state.database;
+    let (episode, subscription) = find_own_episode(database, &user, id).await?;
+    podcasts::update_episode_state(
+        database,
+        user.user_id,
+        episode.id,
+        EpisodeStateChange {
+            played: Some(request.played),
+            ..Default::default()
+        },
+    )
+    .await?;
+    // Marking changes what the Episode's subscribers Want, so the file may go or come.
+    crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
+    Ok(Json(
+        episode_view(database, &subscription, episode.id).await?,
+    ))
+}
+
+/// GET /api/podcasts/songs/{song_id}/episode - The Episode behind a Podcast
+/// Library Song, for a player to resume and report progress.
+pub async fn get_song_episode(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Path(song_id): Path<String>,
+) -> FerrotuneApiResult<Json<PodcastEpisodeView>> {
+    let database = &state.database;
+    let episode = podcasts::find_episode_by_song_id(database, &song_id)
+        .await?
+        .ok_or_else(|| Error::NotFound(EPISODE_NOT_FOUND.to_string()))?;
+    let subscription = find_feed_subscription(database, &user, episode.feed_id).await?;
+    Ok(Json(
+        episode_view(database, &subscription, episode.id).await?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +680,16 @@ mod tests {
         assert_eq!(retention_settings(Rolling, Some(5)).unwrap(), Some(5));
         assert!(retention_settings(Rolling, None).is_err());
         assert!(retention_settings(Rolling, Some(0)).is_err());
+    }
+
+    #[test]
+    fn played_is_marked_within_the_last_thirty_seconds() {
+        assert!(reaches_end(90_000, Some(120_000)));
+        assert!(!reaches_end(89_999, Some(120_000)));
+        assert!(!reaches_end(0, None));
+        assert!(!reaches_end(0, Some(0)));
+        // A short Song's start is still not played.
+        assert!(!reaches_end(0, Some(20_000)));
     }
 
     #[test]

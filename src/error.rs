@@ -117,6 +117,9 @@ pub enum Error {
 
     #[error("Conflict: {0}")]
     Conflict(String),
+
+    #[error("Bad gateway: {0}")]
+    BadGateway(String),
 }
 
 impl Error {
@@ -128,6 +131,7 @@ impl Error {
             Error::ConflictingAuthParams | Error::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Database(_)
             | Error::Orm(_)

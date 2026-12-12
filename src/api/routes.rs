@@ -13,7 +13,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use serde::Serialize;
@@ -140,6 +140,27 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/podcasts/subscriptions/{id}/check",
             post(podcasts::check_subscription),
+        )
+        .route(
+            "/podcasts/subscriptions/{id}/episodes",
+            get(podcasts::list_episodes),
+        )
+        .route(
+            "/podcasts/episodes/{id}/fetch",
+            post(podcasts::fetch_episode),
+        )
+        .route(
+            "/podcasts/episodes/{id}/discard",
+            post(podcasts::discard_episode),
+        )
+        .route(
+            "/podcasts/episodes/{id}/progress",
+            put(podcasts::save_progress),
+        )
+        .route("/podcasts/episodes/{id}/played", put(podcasts::set_played))
+        .route(
+            "/podcasts/songs/{song_id}/episode",
+            get(podcasts::get_song_episode),
         )
         // Playlist folder endpoints
         .route("/playlist-folders", get(playlists::get_playlist_folders))

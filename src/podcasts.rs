@@ -541,7 +541,7 @@ async fn store_fetched(
                 .map_err(|e| e.to_string())?;
             for song_id in orphaned {
                 // The merged feed is stored either way; a stray file is only logged.
-                if let Err(error) = remove_song(database, &song_id).await {
+                if let Err(error) = remove_song(database, &song_id, None).await {
                     tracing::warn!("Failed to remove duplicate podcast song {song_id}: {error}");
                 }
             }
@@ -612,14 +612,7 @@ pub async fn reconcile_feed(
         let Some(song_id) = episode.song_id.as_deref() else {
             continue;
         };
-        let outcome = async {
-            remove_song(database, song_id).await?;
-            podcasts::set_episode_song(database, episode.id, None)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        .await;
-        if let Err(error) = outcome {
+        if let Err(error) = remove_song(database, song_id, Some(episode.id)).await {
             tracing::warn!(
                 "Failed to remove podcast episode {}: {error}",
                 episode.title
@@ -779,9 +772,15 @@ async fn create_unused_file(
     Err(format!("No free file name for {stem}.{ext}"))
 }
 
-/// Deletes a Song the way the scanner removes a missing file: the file goes,
-/// then it is rescanned, which drops the Song row and its playlist entries.
-async fn remove_song(database: &Database, song_id: &str) -> Result<(), String> {
+/// Deletes a Song's file and rescans the folder, which drops the Song row. With
+/// `episode`, that Episode's `song_id` is cleared as soon as the file is gone, so
+/// a failed rescan cannot leave it pointing at a missing file and a later fetch
+/// downloads it again.
+async fn remove_song(
+    database: &Database,
+    song_id: &str,
+    episode: Option<i64>,
+) -> Result<(), String> {
     let Some((relative, Some(folder_id))) = podcasts::find_song_location(database, song_id)
         .await
         .map_err(|e| e.to_string())?
@@ -797,6 +796,11 @@ async fn remove_song(database: &Database, song_id: &str) -> Result<(), String> {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("Failed to delete {}: {error}", path.display())),
+    }
+    if let Some(episode_id) = episode {
+        podcasts::set_episode_song(database, episode_id, None)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     scan_specific_files(database, folder_id, vec![path])
         .await
@@ -886,7 +890,7 @@ pub fn safe_file_name(name: &str) -> String {
 }
 
 /// When an Episode counts as new: its publish date, else when it was first seen.
-fn order_key(episode: &PodcastEpisode) -> DateTime<FixedOffset> {
+pub fn order_key(episode: &PodcastEpisode) -> DateTime<FixedOffset> {
     episode.published_at.unwrap_or(episode.first_seen_at)
 }
 

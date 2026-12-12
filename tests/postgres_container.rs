@@ -567,6 +567,47 @@ fn test_postgres_seaorm_entities_round_trip() {
                 .is_none()
         );
 
+        // Per-user state: a write sets only the fields it names, so a progress
+        // save keeps the discard, and a played toggle keeps the position.
+        podcasts::update_episode_state(
+            &database,
+            subscriber.id,
+            episode.id,
+            podcasts::EpisodeStateChange {
+                position_ms: Some(42_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        podcasts::update_episode_state(
+            &database,
+            subscriber.id,
+            episode.id,
+            podcasts::EpisodeStateChange {
+                played: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = podcasts::get_episode_state(&database, subscriber.id, episode.id)
+            .await
+            .unwrap()
+            .expect("state row should exist");
+        assert!(state.discarded);
+        assert!(state.played);
+        assert_eq!(state.position_ms, Some(42_000));
+        let by_song = podcasts::find_episode_by_song_id(&database, "song-pg")
+            .await
+            .unwrap()
+            .expect("episode should be found by its song");
+        assert_eq!(by_song.id, episode.id);
+        assert!(podcasts::find_song_duration_seconds(&database, "song-pg")
+            .await
+            .unwrap()
+            .is_some());
+
         // Merging a feed into another: the duplicate episode keeps its Song,
         // the subscriptions become one with the more generous retention and both
         // labels, and the emptied feed is deleted.

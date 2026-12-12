@@ -219,6 +219,18 @@ pub async fn find_song_location(
         .await?)
 }
 
+/// A Song's duration in seconds; 0 when the file's length is unknown.
+pub async fn find_song_duration_seconds(database: &Database, song_id: &str) -> Result<Option<i64>> {
+    use entity::songs::{Column, Entity};
+
+    Ok(Entity::find_by_id(song_id.to_string())
+        .select_only()
+        .column(Column::Duration)
+        .into_tuple::<i64>()
+        .one(database.conn())
+        .await?)
+}
+
 pub async fn set_episode_song(
     database: &Database,
     episode_id: i64,
@@ -232,6 +244,25 @@ pub async fn set_episode_song(
     .update(database.conn())
     .await?;
     Ok(())
+}
+
+pub async fn find_episode_by_id(database: &Database, id: i64) -> Result<Option<PodcastEpisode>> {
+    Ok(entity::podcast_episodes::Entity::find_by_id(id)
+        .one(database.conn())
+        .await?)
+}
+
+/// The Episode whose Song is `song_id`, if it is a Downloaded Episode.
+pub async fn find_episode_by_song_id(
+    database: &Database,
+    song_id: &str,
+) -> Result<Option<PodcastEpisode>> {
+    use entity::podcast_episodes::{Column, Entity};
+
+    Ok(Entity::find()
+        .filter(Column::SongId.eq(song_id))
+        .one(database.conn())
+        .await?)
 }
 
 /// Every user's state on the Episodes of a feed.
@@ -628,6 +659,60 @@ fn dedupe_labels(labels: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|label| seen.insert(label.clone()))
         .collect()
+}
+
+/// The per-user state fields one write sets; a `None` field is left as it is.
+#[derive(Default)]
+pub struct EpisodeStateChange {
+    pub discarded: Option<bool>,
+    pub fetched: Option<bool>,
+    pub played: Option<bool>,
+    pub position_ms: Option<i64>,
+}
+
+/// Writes only the fields `change` names, creating the state row if needed, so
+/// a progress save cannot undo a concurrent Discard.
+pub async fn update_episode_state(
+    database: &Database,
+    user_id: i64,
+    episode_id: i64,
+    change: EpisodeStateChange,
+) -> Result<()> {
+    use entity::podcast_episode_user_states::{ActiveModel, Column, Entity};
+
+    let now = Utc::now().fixed_offset();
+    Entity::insert(ActiveModel {
+        user_id: Set(user_id),
+        episode_id: Set(episode_id),
+        updated_at: Set(now),
+        ..Default::default()
+    })
+    .on_conflict(
+        OnConflict::columns([Column::UserId, Column::EpisodeId])
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(database.conn())
+    .await?;
+
+    let mut update = Entity::update_many()
+        .col_expr(Column::UpdatedAt, Expr::value(now))
+        .filter(Column::UserId.eq(user_id))
+        .filter(Column::EpisodeId.eq(episode_id));
+    if let Some(discarded) = change.discarded {
+        update = update.col_expr(Column::Discarded, Expr::value(discarded));
+    }
+    if let Some(fetched) = change.fetched {
+        update = update.col_expr(Column::Fetched, Expr::value(fetched));
+    }
+    if let Some(played) = change.played {
+        update = update.col_expr(Column::Played, Expr::value(played));
+    }
+    if let Some(position_ms) = change.position_ms {
+        update = update.col_expr(Column::PositionMs, Expr::value(position_ms));
+    }
+    update.exec(database.conn()).await?;
+    Ok(())
 }
 
 pub async fn get_episode_state(
