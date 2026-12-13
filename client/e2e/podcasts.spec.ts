@@ -1,5 +1,6 @@
 /**
- * Podcasts - Podcast Library choice, subscribing by Show Link, OPML export.
+ * Podcasts - Podcast Library choice, subscribing by Show Link, OPML export,
+ * and an Episode's download, playback, resume and discard.
  */
 
 import * as fs from "fs";
@@ -7,6 +8,7 @@ import * as http from "http";
 import * as os from "os";
 import * as path from "path";
 import type { AddressInfo } from "net";
+import type { Locator, Page } from "@playwright/test";
 import {
   isolatedTest as test,
   expect,
@@ -20,6 +22,46 @@ const FIXTURE_MP3 = path.resolve(
   "../../tests/fixtures/music/simple.mp3",
 );
 const FEED_TITLE = "Ferrotune E2E Show";
+const EPISODE_TITLE = "E2E Episode One";
+const EPISODE_NOTES = "Show notes with a guest, Ada Lovelace.";
+
+const MPEG1_LAYER3_BITRATES = [
+  0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+];
+const MPEG1_SAMPLE_RATES = [44100, 48000, 32000];
+
+/** Bytes of one MPEG-1 Layer III frame, from its header. */
+function mpegFrameLength(data: Buffer, index: number): number {
+  const header = data[index + 2];
+  const bitrate = MPEG1_LAYER3_BITRATES[header >> 4] * 1000;
+  const sampleRate = MPEG1_SAMPLE_RATES[(header >> 2) & 3];
+  const padding = (header >> 1) & 1;
+  return Math.floor((144 * bitrate) / sampleRate) + padding;
+}
+
+/**
+ * The fixture's audio frames, repeated eight times, without the ID3 tag or the
+ * LAME Info frame: that frame makes the server read a one-second duration, and
+ * playback has to run past a resume point.
+ */
+function longEpisodeAudio(): Buffer {
+  const data = fs.readFileSync(FIXTURE_MP3);
+  let info = 0;
+  if (data.subarray(0, 3).toString() === "ID3") {
+    info =
+      10 +
+      ((data[6] & 0x7f) << 21) +
+      ((data[7] & 0x7f) << 14) +
+      ((data[8] & 0x7f) << 7) +
+      (data[9] & 0x7f);
+  }
+  const firstAudio = info + mpegFrameLength(data, info);
+  return Buffer.concat(
+    Array.from({ length: 8 }, () => data.subarray(firstAudio)),
+  );
+}
+
+const EPISODE_AUDIO = longEpisodeAudio();
 
 function basicAuth(server: ServerInfo): string {
   return `Basic ${Buffer.from(`${server.username}:${server.password}`).toString("base64")}`;
@@ -47,6 +89,41 @@ async function apiJson(
   return (await response.json()) as { id: number };
 }
 
+async function saveProgress(
+  server: ServerInfo,
+  episodeId: number,
+  positionMs: number,
+): Promise<void> {
+  const response = await fetch(
+    `${server.url}/api/podcasts/episodes/${episodeId}/progress`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: basicAuth(server),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ positionMs }),
+    },
+  );
+  if (!response.ok) throw new Error(`progress failed: ${response.status}`);
+}
+
+async function listEpisodes(
+  server: ServerInfo,
+  subscriptionId: number,
+): Promise<{ id: number; title: string; positionMs: number }[]> {
+  const response = await fetch(
+    `${server.url}/api/podcasts/subscriptions/${subscriptionId}/episodes`,
+    { headers: { Authorization: basicAuth(server) } },
+  );
+  if (!response.ok) throw new Error(`episodes failed: ${response.status}`);
+  return (
+    (await response.json()) as {
+      episodes: { id: number; title: string; positionMs: number }[];
+    }
+  ).episodes;
+}
+
 /** A Podcast Library in a temp dir, added as a music folder. Never tests/fixtures. */
 async function addPodcastLibrary(
   server: ServerInfo,
@@ -71,17 +148,20 @@ async function startFeedServer(): Promise<{
   const feedServer = http.createServer((request, response) => {
     if (request.url === "/feed.xml") {
       response.writeHead(200, { "Content-Type": "application/rss+xml" });
+      // The feed's hour-long duration keeps a few seconds of playback from counting as Played.
       response.end(`<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0">
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
   <channel>
     <title>${FEED_TITLE}</title>
     <link>${origin}/</link>
     <description>Feed for the Playwright podcast spec</description>
     <item>
-      <title>E2E Episode One</title>
+      <title>${EPISODE_TITLE}</title>
       <guid isPermaLink="false">e2e-episode-1</guid>
       <pubDate>Mon, 01 Jun 2026 10:00:00 GMT</pubDate>
-      <enclosure url="${origin}/episode.mp3" length="${fs.statSync(FIXTURE_MP3).size}" type="audio/mpeg"/>
+      <description>${EPISODE_NOTES}</description>
+      <itunes:duration>1:00:00</itunes:duration>
+      <enclosure url="${origin}/episode.mp3" length="${EPISODE_AUDIO.length}" type="audio/mpeg"/>
     </item>
   </channel>
 </rss>`);
@@ -89,7 +169,7 @@ async function startFeedServer(): Promise<{
     }
     if (request.url === "/episode.mp3") {
       response.writeHead(200, { "Content-Type": "audio/mpeg" });
-      fs.createReadStream(FIXTURE_MP3).pipe(response);
+      response.end(EPISODE_AUDIO);
       return;
     }
     response.writeHead(404).end();
@@ -106,6 +186,34 @@ async function startFeedServer(): Promise<{
         feedServer.close(() => resolve());
       }),
   };
+}
+
+/** Waits until the Episode row shows its download, reloading while the background download runs. */
+async function expectDownloaded(page: Page, row: Locator) {
+  await expect(async () => {
+    await page.reload();
+    await expect(row.getByText("Downloaded", { exact: true })).toBeVisible({
+      timeout: 1000,
+    });
+  }).toPass({ timeout: 30_000 });
+}
+
+/**
+ * The player's shown position in whole seconds. Read from the display because
+ * a transcoded seek restarts the audio element's clock at zero.
+ */
+async function shownSeconds(page: Page): Promise<number> {
+  const text = await page
+    .getByTestId("player-bar")
+    .getByTestId("progress-current-duration")
+    .first()
+    .textContent();
+  return (text ?? "0:00")
+    .split("/")[0]
+    .trim()
+    .split(":")
+    .map(Number)
+    .reduce((total, part) => total * 60 + part, 0);
 }
 
 test.describe("Podcasts", () => {
@@ -205,6 +313,184 @@ test.describe("Podcasts", () => {
       expect(download.suggestedFilename()).toBe("ferrotune-podcasts.opml");
       const opml = fs.readFileSync((await download.path()) as string, "utf8");
       expect(opml).toContain(feed.feedUrl);
+    } finally {
+      await feed.close();
+      fs.rmSync(library.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("downloads an episode, plays it, saves progress and unsubscribes", async ({
+    authenticatedPage: page,
+    server,
+  }) => {
+    const library = await addPodcastLibrary(server);
+    await apiJson(server, "PUT", "/api/config", {
+      podcastLibraryFolderId: library.folderId,
+    });
+    const feed = await startFeedServer();
+    try {
+      // Backlog 1 downloads the feed's one Episode.
+      const subscription = await apiJson(
+        server,
+        "POST",
+        "/api/podcasts/subscriptions",
+        {
+          url: feed.feedUrl,
+          retention: "rolling",
+          rollingCount: 5,
+          backlogCount: 1,
+          labels: [],
+        },
+      );
+      const episodeRow = page
+        .getByTestId("podcast-episode")
+        .filter({ hasText: EPISODE_TITLE });
+
+      await gotoAppPath(page, "/podcasts");
+      await page
+        .locator('a[href^="/podcasts/"]')
+        .filter({ hasText: FEED_TITLE })
+        .click();
+      await expect(page).toHaveURL(new RegExp(`/podcasts/${subscription.id}$`));
+
+      await expectDownloaded(page, episodeRow);
+
+      await episodeRow
+        .getByRole("button", { name: "Play", exact: true })
+        .click();
+      await expect(page.getByTestId("player-bar")).toContainText(EPISODE_TITLE);
+
+      // The fixture is a few seconds long, so the progress is saved when it ends or pauses.
+      await expect
+        .poll(async () => {
+          const episodes = await listEpisodes(server, subscription.id);
+          return episodes.find((episode) => episode.title === EPISODE_TITLE)
+            ?.positionMs;
+        })
+        .toBeGreaterThan(0);
+
+      await page.reload();
+      await expect(
+        episodeRow.getByText("Started", { exact: true }),
+      ).toBeVisible();
+
+      await episodeRow
+        .getByRole("button", { name: "Discard", exact: true })
+        .click();
+      await expect(episodeRow).toHaveCount(0);
+
+      await page.getByRole("switch", { name: "Show discarded" }).click();
+      await expect(episodeRow).toBeVisible();
+      await expect(
+        episodeRow.getByText("Discarded", { exact: true }),
+      ).toBeVisible();
+
+      await page.locator("summary", { hasText: "Settings" }).click();
+      await page
+        .getByRole("button", { name: "Unsubscribe", exact: true })
+        .click();
+      const dialog = page.getByRole("alertdialog");
+      await expect(
+        dialog.getByText(/discards all your episodes/i),
+      ).toBeVisible();
+      await dialog
+        .getByRole("button", { name: "Unsubscribe", exact: true })
+        .click();
+
+      await expect(page).toHaveURL(/\/podcasts$/);
+      await expect(page.getByText("No podcasts yet")).toBeVisible();
+      await expect(
+        page.locator('a[href^="/podcasts/"]').filter({ hasText: FEED_TITLE }),
+      ).toHaveCount(0);
+    } finally {
+      await feed.close();
+      fs.rmSync(library.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("resumes an episode at its saved position", async ({
+    authenticatedPage: page,
+    server,
+  }) => {
+    const library = await addPodcastLibrary(server);
+    await apiJson(server, "PUT", "/api/config", {
+      podcastLibraryFolderId: library.folderId,
+    });
+    const feed = await startFeedServer();
+    try {
+      const subscription = await apiJson(
+        server,
+        "POST",
+        "/api/podcasts/subscriptions",
+        {
+          url: feed.feedUrl,
+          retention: "rolling",
+          rollingCount: 5,
+          backlogCount: 1,
+          labels: [],
+        },
+      );
+      const [episode] = await listEpisodes(server, subscription.id);
+      const episodeRow = page
+        .getByTestId("podcast-episode")
+        .filter({ hasText: EPISODE_TITLE });
+      await gotoAppPath(page, `/podcasts/${subscription.id}`);
+      await expectDownloaded(page, episodeRow);
+      await saveProgress(server, episode.id, 4000);
+
+      await page.reload();
+      await expect(
+        episodeRow.getByText("Started", { exact: true }),
+      ).toBeVisible();
+      await episodeRow
+        .getByRole("button", { name: "Play", exact: true })
+        .click();
+      await expect(page.getByTestId("player-bar")).toContainText(EPISODE_TITLE);
+
+      // Playback jumps to the saved position (4 s). Without resuming, the shown
+      // position would need 4 s of playback, longer than the poll window.
+      await expect
+        .poll(() => shownSeconds(page), { timeout: 2000 })
+        .toBeGreaterThanOrEqual(4);
+    } finally {
+      await feed.close();
+      fs.rmSync(library.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("finds an episode by its show notes and opens its show", async ({
+    authenticatedPage: page,
+    server,
+  }) => {
+    const library = await addPodcastLibrary(server);
+    await apiJson(server, "PUT", "/api/config", {
+      podcastLibraryFolderId: library.folderId,
+    });
+    const feed = await startFeedServer();
+    try {
+      const subscription = await apiJson(
+        server,
+        "POST",
+        "/api/podcasts/subscriptions",
+        {
+          url: feed.feedUrl,
+          retention: "rolling",
+          rollingCount: 5,
+          backlogCount: 0,
+          labels: [],
+        },
+      );
+
+      await gotoAppPath(page, "/podcasts");
+      await page
+        .getByRole("searchbox", { name: "Search podcasts" })
+        .fill("Lovelace");
+      await page.getByRole("link", { name: new RegExp(EPISODE_TITLE) }).click();
+
+      await expect(page).toHaveURL(new RegExp(`/podcasts/${subscription.id}$`));
+      await expect(
+        page.getByRole("heading", { level: 1, name: FEED_TITLE }),
+      ).toBeVisible();
     } finally {
       await feed.close();
       fs.rmSync(library.dir, { recursive: true, force: true });

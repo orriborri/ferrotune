@@ -23,13 +23,10 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { CoverImage } from "@/components/shared/cover-image";
-
-const BACKLOG_OPTIONS = [
-  { value: "0", label: "None" },
-  { value: "1", label: "Newest 1" },
-  { value: "5", label: "Newest 5" },
-  { value: "all", label: "All" },
-] as const;
+import {
+  BACKLOG_OPTIONS,
+  type BacklogValue,
+} from "@/components/podcasts/format";
 
 const RETENTION_HINTS: Record<PodcastRetention, string> = {
   archive: "every new episode",
@@ -49,8 +46,7 @@ export function AddShowDialog({ onClose }: AddShowDialogProps) {
   const [searchTerm, setSearchTerm] = useState("");
   const [retention, setRetention] = useState<PodcastRetention>("rolling");
   const [rollingCount, setRollingCount] = useState("5");
-  const [backlog, setBacklog] =
-    useState<(typeof BACKLOG_OPTIONS)[number]["value"]>("1");
+  const [backlog, setBacklog] = useState<BacklogValue>("1");
 
   const rollingValid =
     retention === "archive" ||
@@ -156,9 +152,7 @@ export function AddShowDialog({ onClose }: AddShowDialogProps) {
             <Label htmlFor="podcast-backlog">Backlog</Label>
             <Select
               value={backlog}
-              onValueChange={(value) =>
-                setBacklog(value as (typeof BACKLOG_OPTIONS)[number]["value"])
-              }
+              onValueChange={(value) => setBacklog(value as BacklogValue)}
             >
               <SelectTrigger id="podcast-backlog">
                 <SelectValue />

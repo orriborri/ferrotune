@@ -268,8 +268,8 @@ pub fn parse_feed(xml: &str) -> Result<Feed, String> {
         author: clean(channel.author),
         description: clean(channel.description.or(channel.summary)),
         categories: dedupe(channel.categories),
-        artwork: channel.itunes_image.or(channel.rss_image),
-        website: clean(channel.website),
+        artwork: clean(channel.itunes_image.or(channel.rss_image)).filter(|url| is_web_url(url)),
+        website: clean(channel.website).filter(|url| is_web_url(url)),
         language: clean(channel.language),
         new_feed_url: clean(channel.new_feed_url),
         episodes,
@@ -284,7 +284,7 @@ fn into_episode(item: Item) -> Option<Episode> {
         audio_url: enclosure.url,
         title: item.title.unwrap_or_default().trim().to_string(),
         show_notes: clean(item.encoded.or(item.description).or(item.summary)),
-        artwork: item.itunes_image,
+        artwork: clean(item.itunes_image).filter(|url| is_web_url(url)),
         published_at: item
             .pub_date
             .and_then(|date| DateTime::parse_from_rfc2822(date.trim()).ok()),
@@ -1382,6 +1382,32 @@ pub fn wanted_by_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_links_and_artwork_are_kept_only_when_http_or_https() {
+        let feed = |website: &str, image: &str| {
+            format!(
+                r#"<?xml version="1.0"?><rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+                <title>Show</title><link>{website}</link><itunes:image href="{image}"/>
+                <item><title>E</title><enclosure url="https://f.example/e.mp3" type="audio/mpeg"/>
+                <itunes:image href="{image}"/></item></channel></rss>"#
+            )
+        };
+        let parsed =
+            parse_feed(&feed("javascript:alert(1)", "data:image/png;base64,AAAA")).unwrap();
+        assert_eq!(parsed.website, None);
+        assert_eq!(parsed.artwork, None);
+        assert_eq!(parsed.episodes[0].artwork, None);
+
+        let parsed =
+            parse_feed(&feed("https://show.example/", "https://img.example/a.jpg")).unwrap();
+        assert_eq!(parsed.website.as_deref(), Some("https://show.example/"));
+        assert_eq!(parsed.artwork.as_deref(), Some("https://img.example/a.jpg"));
+        assert_eq!(
+            parsed.episodes[0].artwork.as_deref(),
+            Some("https://img.example/a.jpg")
+        );
+    }
 
     #[test]
     fn opml_urls_come_from_outlines_at_any_depth_once_each() {

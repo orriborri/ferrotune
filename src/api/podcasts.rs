@@ -546,6 +546,9 @@ pub async fn delete_subscription(
 pub struct PodcastEpisodeView {
     #[ts(type = "number")]
     pub id: i64,
+    /// The caller's Subscription the Episode belongs to, for linking to its show.
+    #[ts(type = "number")]
+    pub subscription_id: i64,
     pub title: String,
     pub show_notes: Option<String>,
     pub artwork_url: Option<String>,
@@ -663,6 +666,7 @@ async fn episode_views(
             let is_wanted = wanted.contains(&episode.id);
             PodcastEpisodeView {
                 id: episode.id,
+                subscription_id: subscription.id,
                 title: episode.title,
                 show_notes: episode.show_notes,
                 artwork_url: episode.artwork_url,

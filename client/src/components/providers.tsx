@@ -61,6 +61,7 @@ import {
 import { resetServerPreferences } from "@/lib/store/server-storage";
 import { needsDarkForeground } from "@/lib/utils/color";
 import { useQueueCacheSync } from "@/lib/hooks/use-queue-cache-sync";
+import { usePodcastProgress } from "@/lib/hooks/use-podcast-progress";
 import {
   useOfflineMode,
   useOnlineTransition,
@@ -107,6 +108,7 @@ function AudioEngineProvider({ children }: { children: React.ReactNode }) {
   useBackButtonClose(); // Handle Android back button to close menus
   useCastInit(); // Initialize Chromecast SDK
   useQueueCacheSync(isCacheRestored); // Sync queue state ↔ React Query cache
+  usePodcastProgress(); // Resume podcast Songs and save their progress
   return (
     <>
       <SessionEventHandler />

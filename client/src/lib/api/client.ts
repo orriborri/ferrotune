@@ -68,6 +68,12 @@ import type { DirectoryShow } from "./generated/DirectoryShow";
 import type { OpmlImportResponse } from "./generated/OpmlImportResponse";
 import type { PodcastSubscriptionInfo } from "./generated/PodcastSubscriptionInfo";
 import type { PodcastSubscriptionsResponse } from "./generated/PodcastSubscriptionsResponse";
+import type { PodcastEpisodeView } from "./generated/PodcastEpisodeView";
+import type { PodcastEpisodesResponse } from "./generated/PodcastEpisodesResponse";
+import type { PersonEpisode } from "./generated/PersonEpisode";
+import type { SavePodcastProgressRequest } from "./generated/SavePodcastProgressRequest";
+import type { SetPodcastPlayedRequest } from "./generated/SetPodcastPlayedRequest";
+import type { UpdatePodcastSubscriptionRequest } from "./generated/UpdatePodcastSubscriptionRequest";
 import type { PeriodReviewResponse } from "./generated/PeriodReviewResponse";
 import type { ImportPlaylistRequest } from "./generated/ImportPlaylistRequest";
 import type { ImportPlaylistResponse } from "./generated/ImportPlaylistResponse";
@@ -2535,6 +2541,132 @@ export class FerrotuneClient {
       );
     }
     return response.blob();
+  }
+
+  /** Sends only the given fields; absent ones stay as they are on the server. */
+  async updatePodcastSubscription(
+    id: number,
+    request: Partial<UpdatePodcastSubscriptionRequest>,
+  ): Promise<PodcastSubscriptionInfo> {
+    return this.request(
+      `/api/podcasts/subscriptions/${id}`,
+      { method: "PATCH", body: JSON.stringify(request) },
+      true,
+    );
+  }
+
+  async checkPodcastSubscription(id: number): Promise<PodcastSubscriptionInfo> {
+    return this.request(
+      `/api/podcasts/subscriptions/${id}/check`,
+      { method: "POST" },
+      true,
+    );
+  }
+
+  /** Unsubscribes, discarding the caller's Episodes of the show. */
+  async deletePodcastSubscription(id: number): Promise<void> {
+    await this.request(
+      `/api/podcasts/subscriptions/${id}`,
+      { method: "DELETE" },
+      true,
+    );
+  }
+
+  async listPodcastEpisodes(
+    subscriptionId: number,
+    params: { limit?: number; offset?: number; includeDiscarded?: boolean },
+  ): Promise<PodcastEpisodesResponse> {
+    return this.request(
+      buildEndpoint(`/api/podcasts/subscriptions/${subscriptionId}/episodes`, {
+        ...params,
+      }),
+      {},
+      true,
+    );
+  }
+
+  /** Lifts the caller's Discard and downloads the Episode; 502 when the download fails. */
+  async fetchPodcastEpisode(id: number): Promise<PodcastEpisodeView> {
+    return this.request(
+      `/api/podcasts/episodes/${id}/fetch`,
+      { method: "POST" },
+      true,
+    );
+  }
+
+  async discardPodcastEpisode(id: number): Promise<void> {
+    await this.request(
+      `/api/podcasts/episodes/${id}/discard`,
+      { method: "POST" },
+      true,
+    );
+  }
+
+  async savePodcastProgress(
+    id: number,
+    positionMs: number,
+  ): Promise<PodcastEpisodeView> {
+    const body: SavePodcastProgressRequest = { positionMs };
+    return this.request(
+      `/api/podcasts/episodes/${id}/progress`,
+      { method: "PUT", body: JSON.stringify(body) },
+      true,
+    );
+  }
+
+  async setPodcastEpisodePlayed(
+    id: number,
+    played: boolean,
+  ): Promise<PodcastEpisodeView> {
+    const body: SetPodcastPlayedRequest = { played };
+    return this.request(
+      `/api/podcasts/episodes/${id}/played`,
+      { method: "PUT", body: JSON.stringify(body) },
+      true,
+    );
+  }
+
+  /**
+   * Saves a position as the page unloads. `keepalive` lets the request outlive
+   * the page; the response is not needed.
+   */
+  savePodcastProgressOnExit(id: number, positionMs: number): void {
+    const body: SavePodcastProgressRequest = { positionMs };
+    fetch(`${this.serverUrl}/api/podcasts/episodes/${id}/progress`, {
+      method: "PUT",
+      keepalive: true,
+      headers: { ...this.getAuthHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).catch((error: unknown) =>
+      console.debug("Podcast progress not saved on exit", error),
+    );
+  }
+
+  /** The Episode behind a Podcast Library Song; 404 for any other Song. */
+  async getPodcastSongEpisode(songId: string): Promise<PodcastEpisodeView> {
+    return this.request(
+      `/api/podcasts/songs/${encodeURIComponent(songId)}/episode`,
+      {},
+      true,
+    );
+  }
+
+  /** Episodes of the caller's own Subscriptions whose Show Notes match. */
+  async searchPodcastEpisodes(query: string): Promise<PodcastEpisodeView[]> {
+    return this.request(
+      buildEndpoint("/api/podcasts/search", { q: query }),
+      {},
+      true,
+    );
+  }
+
+  /** Episodes featuring a person; needs Podcast Index (see `ServerFeatures.podcastPersonSearch`). */
+  async searchPodcastPeople(query: string): Promise<PersonEpisode[]> {
+    return this.request(
+      buildEndpoint("/api/podcasts/directory/people", { q: query }),
+      {},
+      true,
+    );
   }
 
   // ==========================================

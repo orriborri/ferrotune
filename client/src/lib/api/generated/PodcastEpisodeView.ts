@@ -4,4 +4,8 @@
  * One Episode as the caller sees it. `songId` is set only while the caller
  * Wants the Episode, so someone else's copy reads as not downloaded.
  */
-export type PodcastEpisodeView = { id: number, title: string, showNotes: string | null, artworkUrl: string | null, publishedAt: string | null, durationSeconds: number | null, season: number | null, episodeNumber: number | null, link: string | null, songId: string | null, started: boolean, played: boolean, positionMs: number, discarded: boolean, fetched: boolean, };
+export type PodcastEpisodeView = { id: number, 
+/**
+ * The caller's Subscription the Episode belongs to, for linking to its show.
+ */
+subscriptionId: number, title: string, showNotes: string | null, artworkUrl: string | null, publishedAt: string | null, durationSeconds: number | null, season: number | null, episodeNumber: number | null, link: string | null, songId: string | null, started: boolean, played: boolean, positionMs: number, discarded: boolean, fetched: boolean, };

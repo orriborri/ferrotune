@@ -16,6 +16,7 @@ import { MediaCard } from "@/components/shared/media-card";
 import { AddShowDialog } from "@/components/podcasts/add-show-dialog";
 import { OpmlImportDialog } from "@/components/podcasts/opml-import-dialog";
 import { podcastSubscriptionsQuery } from "@/components/podcasts/queries";
+import { PodcastSearch } from "@/components/podcasts/podcast-search";
 
 function SubscriptionCard({
   subscription,
@@ -215,6 +216,12 @@ export default function PodcastsPage() {
             </>
           )}
           <ExportButton />
+        </div>
+      )}
+
+      {data && data.library !== "notChosen" && (
+        <div className="px-4 lg:px-6 pt-4">
+          <PodcastSearch subscriptions={data.subscriptions} />
         </div>
       )}
 

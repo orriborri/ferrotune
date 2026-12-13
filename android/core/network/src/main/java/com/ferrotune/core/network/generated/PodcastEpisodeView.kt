@@ -9,6 +9,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class PodcastEpisodeView(
     val id: Long,
+    val subscriptionId: Long,
     val title: String,
     val showNotes: String? = null,
     val artworkUrl: String? = null,
