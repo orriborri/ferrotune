@@ -63,6 +63,11 @@ import type { DirectoryPagedResponse } from "./generated/DirectoryPagedResponse"
 import type { GetDirectoryPagedParams } from "./generated/GetDirectoryPagedParams";
 import type { ServerConfigResponse } from "./generated/ServerConfigResponse";
 import type { UpdateServerConfigRequest } from "./generated/UpdateServerConfigRequest";
+import type { CreatePodcastSubscriptionRequest } from "./generated/CreatePodcastSubscriptionRequest";
+import type { DirectoryShow } from "./generated/DirectoryShow";
+import type { OpmlImportResponse } from "./generated/OpmlImportResponse";
+import type { PodcastSubscriptionInfo } from "./generated/PodcastSubscriptionInfo";
+import type { PodcastSubscriptionsResponse } from "./generated/PodcastSubscriptionsResponse";
 import type { PeriodReviewResponse } from "./generated/PeriodReviewResponse";
 import type { ImportPlaylistRequest } from "./generated/ImportPlaylistRequest";
 import type { ImportPlaylistResponse } from "./generated/ImportPlaylistResponse";
@@ -2468,11 +2473,68 @@ export class FerrotuneClient {
    */
   async updateServerConfig(
     request: UpdateServerConfigRequest,
+    silent: boolean = false,
   ): Promise<ServerConfigResponse> {
-    return this.request("/api/config", {
-      method: "PUT",
-      body: JSON.stringify(request),
+    return this.request(
+      "/api/config",
+      { method: "PUT", body: JSON.stringify(request) },
+      silent,
+    );
+  }
+
+  // ==========================================
+  // Podcasts
+  // ==========================================
+  // Podcast calls stay silent: the podcast UI shows the server's message inline.
+
+  async getPodcastSubscriptions(): Promise<PodcastSubscriptionsResponse> {
+    return this.request("/api/podcasts/subscriptions", {}, true);
+  }
+
+  async createPodcastSubscription(
+    request: CreatePodcastSubscriptionRequest,
+  ): Promise<PodcastSubscriptionInfo> {
+    return this.request(
+      "/api/podcasts/subscriptions",
+      { method: "POST", body: JSON.stringify(request) },
+      true,
+    );
+  }
+
+  async searchPodcastDirectory(query: string): Promise<DirectoryShow[]> {
+    return this.request(
+      buildEndpoint("/api/podcasts/directory/search", { q: query }),
+      {},
+      true,
+    );
+  }
+
+  /** Sends the OPML file as the raw request body. */
+  async importPodcastOpml(opml: string): Promise<OpmlImportResponse> {
+    return this.request(
+      "/api/podcasts/opml/import",
+      {
+        method: "POST",
+        headers: { "Content-Type": "text/xml" },
+        body: opml,
+      },
+      true,
+    );
+  }
+
+  async exportPodcastOpml(): Promise<Blob> {
+    const response = await fetch(`${this.serverUrl}/api/podcasts/opml/export`, {
+      headers: this.getAuthHeaders(),
     });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new FerrotuneApiError(
+        response.status,
+        (data.error as string | undefined) ??
+          `Export failed (${response.status})`,
+      );
+    }
+    return response.blob();
   }
 
   // ==========================================

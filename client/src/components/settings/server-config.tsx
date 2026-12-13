@@ -13,6 +13,7 @@ import {
   Database,
   Folder,
   Trash2,
+  Podcast,
 } from "lucide-react";
 import { toast } from "sonner";
 import { getClient } from "@/lib/api/client";
@@ -34,6 +35,13 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   Tooltip,
   TooltipContent,
@@ -86,6 +94,42 @@ export function ServerConfig() {
       readonlyTags !== (config.readonlyTags ?? false) ||
       allowFileDeletion !== (config.allowFileDeletion ?? false)
     : false;
+
+  // Music folders, for the Podcast Library choice
+  const { data: musicFolders = [] } = useQuery({
+    queryKey: ["musicFolders"],
+    queryFn: async () => {
+      const client = getClient();
+      if (!client) throw new Error("Not connected");
+      const response = await client.getAdminMusicFolders();
+      return response.musicFolders ?? [];
+    },
+  });
+
+  // Saves on choice: the Podcast Library is not part of the form's Save Changes.
+  const podcastLibraryMutation = useMutation({
+    mutationFn: async (folderId: number) => {
+      const client = getClient();
+      if (!client) throw new Error("Not connected");
+      return client.updateServerConfig(
+        {
+          serverName: null,
+          maxCoverSize: null,
+          readonlyTags: null,
+          allowFileDeletion: null,
+          configured: null,
+          podcastLibraryFolderId: folderId,
+        },
+        // Silent: the refusal shows inline below, not as a second toast.
+        true,
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["serverConfig"] });
+      queryClient.invalidateQueries({ queryKey: ["podcasts"] });
+      toast.success("Podcast Library saved");
+    },
+  });
 
   // Update mutation
   const updateMutation = useMutation({
@@ -322,6 +366,63 @@ export function ServerConfig() {
               checked={allowFileDeletion}
               onCheckedChange={setAllowFileDeletion}
             />
+          </div>
+        </div>
+
+        <Separator />
+
+        {/* Podcasts */}
+        <div className="space-y-4">
+          <h4 className="text-sm font-medium text-muted-foreground">
+            Podcasts
+          </h4>
+
+          <div className="space-y-2">
+            <Label
+              htmlFor="podcast-library"
+              className="flex items-center gap-2"
+            >
+              <Podcast className="w-4 h-4 text-muted-foreground" />
+              Podcast Library
+            </Label>
+            <Select
+              value={
+                config?.podcastLibraryFolderId
+                  ? String(config.podcastLibraryFolderId)
+                  : ""
+              }
+              onValueChange={(value) =>
+                podcastLibraryMutation.mutate(Number(value))
+              }
+              disabled={podcastLibraryMutation.isPending}
+            >
+              <SelectTrigger id="podcast-library">
+                <SelectValue placeholder="Not chosen" />
+              </SelectTrigger>
+              <SelectContent>
+                {musicFolders
+                  .filter(
+                    (folder) =>
+                      folder.enabled ||
+                      folder.id === config?.podcastLibraryFolderId,
+                  )
+                  .map((folder) => (
+                    <SelectItem key={folder.id} value={String(folder.id)}>
+                      {folder.name}
+                    </SelectItem>
+                  ))}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              Music folder that holds downloaded episodes. Podcasts stay off
+              until one is chosen, and it can't change while episodes are
+              downloaded.
+            </p>
+            {podcastLibraryMutation.error && (
+              <p className="text-xs text-destructive">
+                {podcastLibraryMutation.error.message}
+              </p>
+            )}
           </div>
         </div>
 

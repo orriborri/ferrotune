@@ -37,6 +37,10 @@ const OidcCallbackPage = lazy(() => import("@/app/login/callback/page"));
 const PlaylistsPage = lazy(() => import("@/app/playlists/page"));
 const PlaylistDetailsPage = lazy(() => import("@/app/playlists/details/page"));
 const SmartPlaylistPage = lazy(() => import("@/app/playlists/smart/page"));
+const PodcastsPage = lazy(() => import("@/app/podcasts/page"));
+const PodcastSubscriptionPage = lazy(
+  () => import("@/app/podcasts/subscription/page"),
+);
 const ProfilePage = lazy(() => import("@/app/profile/page"));
 const SongRadioPage = lazy(() => import("@/app/radio/song/page"));
 const ReviewPage = lazy(() => import("@/app/review/page"));
@@ -91,6 +95,11 @@ export function AppRouter() {
           <Route path="playlists" element={<PlaylistsPage />} />
           <Route path="playlists/details" element={<PlaylistDetailsPage />} />
           <Route path="playlists/smart" element={<SmartPlaylistPage />} />
+          <Route path="podcasts" element={<PodcastsPage />} />
+          <Route
+            path="podcasts/:subscriptionId"
+            element={<PodcastSubscriptionPage />}
+          />
           <Route path="profile" element={<ProfilePage />} />
           <Route path="radio/song" element={<SongRadioPage />} />
           <Route path="review" element={<ReviewPage />} />

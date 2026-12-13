@@ -194,6 +194,7 @@ export type { PlaylistSongsResponse } from './PlaylistSongsResponse';
 export type { PlaylistsSortField } from './PlaylistsSortField';
 export type { PodcastEpisodeView } from './PodcastEpisodeView';
 export type { PodcastEpisodesResponse } from './PodcastEpisodesResponse';
+export type { PodcastLibraryState } from './PodcastLibraryState';
 export type { PodcastRetention } from './PodcastRetention';
 export type { PodcastSubscriptionInfo } from './PodcastSubscriptionInfo';
 export type { PodcastSubscriptionsResponse } from './PodcastSubscriptionsResponse';

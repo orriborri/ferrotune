@@ -22,6 +22,7 @@ import {
   Tag,
   Import,
   Play,
+  Podcast,
   Sparkles,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -112,6 +113,7 @@ const sidebarNavItemInactive = "border-l-2 border-transparent";
 const discoverItems = [
   { href: "/", icon: Home, label: "Home" },
   { href: "/search", icon: Search, label: "Search" },
+  { href: "/podcasts", icon: Podcast, label: "Podcasts" },
 ];
 
 const librarySubItems = [

@@ -52,10 +52,21 @@ impl PodcastRetention {
     }
 }
 
+/// Whether the caller can subscribe: what `require_podcast_library` enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub enum PodcastLibraryState {
+    Ready,
+    NotChosen,
+    NoAccess,
+}
+
 #[derive(Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../client/src/lib/api/generated/")]
 pub struct PodcastSubscriptionsResponse {
+    pub library: PodcastLibraryState,
     pub subscriptions: Vec<PodcastSubscriptionInfo>,
 }
 
@@ -150,6 +161,23 @@ fn some_option<'de, D: serde::Deserializer<'de>>(
     Option::<i64>::deserialize(deserializer).map(Some)
 }
 
+/// The caller's standing with the Podcast Library.
+async fn podcast_library_state(
+    state: &AppState,
+    user: &AuthenticatedUser,
+) -> FerrotuneApiResult<PodcastLibraryState> {
+    let Some(folder_id) = podcast_library_folder(&state.database).await else {
+        return Ok(PodcastLibraryState::NotChosen);
+    };
+    let folder_ids =
+        users_repo::get_enabled_accessible_music_folder_ids(&state.database, user.user_id).await?;
+    Ok(if folder_ids.contains(&folder_id) {
+        PodcastLibraryState::Ready
+    } else {
+        PodcastLibraryState::NoAccess
+    })
+}
+
 /// Guards subscribing and changing subscriptions: 409 while no Podcast Library
 /// is chosen, 403 when the caller cannot access it. Listing and unsubscribing
 /// stay open, so a user who lost access can still manage what they have.
@@ -157,15 +185,15 @@ async fn require_podcast_library(
     state: &AppState,
     user: &AuthenticatedUser,
 ) -> FerrotuneApiResult<()> {
-    let Some(folder_id) = podcast_library_folder(&state.database).await else {
-        return Err(Error::Conflict("The Podcast Library isn't chosen yet".to_string()).into());
-    };
-    let folder_ids =
-        users_repo::get_enabled_accessible_music_folder_ids(&state.database, user.user_id).await?;
-    if !folder_ids.contains(&folder_id) {
-        return Err(Error::Forbidden("No access to the Podcast Library".to_string()).into());
+    match podcast_library_state(state, user).await? {
+        PodcastLibraryState::Ready => Ok(()),
+        PodcastLibraryState::NotChosen => {
+            Err(Error::Conflict("The Podcast Library isn't chosen yet".to_string()).into())
+        }
+        PodcastLibraryState::NoAccess => {
+            Err(Error::Forbidden("No access to the Podcast Library".to_string()).into())
+        }
     }
-    Ok(())
 }
 
 /// Checks the retention combination and returns the rolling count to store.
@@ -222,12 +250,16 @@ pub async fn list_subscriptions(
     user: AuthenticatedUser,
     State(state): State<Arc<AppState>>,
 ) -> FerrotuneApiResult<Json<PodcastSubscriptionsResponse>> {
+    let library = podcast_library_state(&state, &user).await?;
     let mut subscriptions = Vec::new();
     for subscription in podcasts::list_subscriptions_for_user(&state.database, user.user_id).await?
     {
         subscriptions.push(describe(&state.database, subscription).await?);
     }
-    Ok(Json(PodcastSubscriptionsResponse { subscriptions }))
+    Ok(Json(PodcastSubscriptionsResponse {
+        library,
+        subscriptions,
+    }))
 }
 
 /// Subscribes `user_id` to a Show Link. Shared by the subscribe endpoint and

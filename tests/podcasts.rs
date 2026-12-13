@@ -2842,3 +2842,41 @@ fn a_backlog_pulls_older_episodes_in_and_null_means_all() {
     assert_eq!(negative.status(), 400);
     let _ = std::fs::remove_dir_all(&library);
 }
+
+/// The listing reports the caller's standing with the Podcast Library, so the
+/// client can tell unset from refused without probing the subscribe endpoints.
+#[test]
+fn the_listing_says_whether_the_podcast_library_is_ready_unset_or_refused() {
+    fn library_state(api: &Api) -> Value {
+        let response = api.get("podcasts/subscriptions");
+        assert_eq!(response.status(), 200);
+        response.json::<Value>().unwrap()["library"].clone()
+    }
+
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let folder_id = temp_music_folder(&admin, "library-state");
+    let user_id = admin.create_user("library-state-listener");
+    let listener = admin.as_user("library-state-listener");
+
+    assert_eq!(library_state(&listener), "notChosen");
+
+    choose_podcast_library(&admin, folder_id);
+    assert!(admin
+        .put(
+            &format!("users/{user_id}/library-access"),
+            json!({ "folderIds": [folder_id] })
+        )
+        .status()
+        .is_success());
+    assert_eq!(library_state(&listener), "ready");
+
+    assert!(admin
+        .put(
+            &format!("users/{user_id}/library-access"),
+            json!({ "folderIds": [] })
+        )
+        .status()
+        .is_success());
+    assert_eq!(library_state(&listener), "noAccess");
+}

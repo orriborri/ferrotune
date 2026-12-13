@@ -1,6 +1,6 @@
 import { Link, useLocation } from "react-router-dom";
 import { motion } from "motion/react";
-import { Home, Search, Library, ListMusic, User } from "lucide-react";
+import { Home, Search, Library, ListMusic, Podcast, User } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { hapticTap } from "@/lib/utils/haptic";
 
@@ -9,6 +9,7 @@ const navItems = [
   { href: "/search", icon: Search, label: "Search" },
   { href: "/library", icon: Library, label: "Library" },
   { href: "/playlists", icon: ListMusic, label: "Playlists" },
+  { href: "/podcasts", icon: Podcast, label: "Podcasts" },
   { href: "/settings", icon: User, label: "Settings" },
 ];
 
