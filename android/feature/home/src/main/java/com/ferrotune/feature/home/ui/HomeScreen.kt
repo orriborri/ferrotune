@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DownloadForOffline
+import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -112,6 +113,7 @@ fun HomeScreen(
     onOpenStats: () -> Unit,
     onOpenReview: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenPodcasts: () -> Unit,
     modifier: Modifier = Modifier,
     /** Extra account-menu content from the app shell (the "Connected Clients" section). */
     accountMenuExtra: @Composable () -> Unit = {},
@@ -219,6 +221,7 @@ fun HomeScreen(
             onOpenStats = onOpenStats,
             onOpenReview = onOpenReview,
             onOpenDownloads = onOpenDownloads,
+            onOpenPodcasts = onOpenPodcasts,
             extra = accountMenuExtra,
         )
     }
@@ -278,6 +281,7 @@ private fun AccountMenuSheet(
     onOpenStats: () -> Unit,
     onOpenReview: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenPodcasts: () -> Unit,
     extra: @Composable () -> Unit,
 ) {
     MediaActionSheet(
@@ -318,6 +322,7 @@ private fun AccountMenuSheet(
             MediaActionRow(icon = Icons.Filled.Person, label = "Profile", onClick = onOpenStats)
             MediaActionRow(icon = Icons.AutoMirrored.Filled.TrendingUp, label = "Your Review", onClick = onOpenReview)
             MediaActionRow(icon = Icons.Filled.DownloadForOffline, label = "Downloads", onClick = onOpenDownloads)
+            MediaActionRow(icon = Icons.Filled.Podcasts, label = "Podcasts", onClick = onOpenPodcasts)
             MediaActionRow(icon = Icons.Filled.Add, label = "Add account", onClick = onAddAccount)
             extra()
             MediaActionSeparator()

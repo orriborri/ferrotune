@@ -85,6 +85,8 @@ import com.ferrotune.feature.playlists.ui.PlaylistDetailScreen
 import com.ferrotune.feature.playlists.ui.PlaylistsScreen
 import com.ferrotune.feature.playlists.ui.SmartPlaylistDetailScreen
 import com.ferrotune.feature.playlists.ui.SmartPlaylistEditorScreen
+import com.ferrotune.feature.podcasts.ui.PodcastShowScreen
+import com.ferrotune.feature.podcasts.ui.PodcastsScreen
 import com.ferrotune.feature.settings.ui.SettingsScreen
 
 object Routes {
@@ -106,11 +108,15 @@ object Routes {
     const val STATS = "stats"
     const val REVIEW = "review"
     const val DOWNLOADS = "downloads"
+    const val PODCASTS = "podcasts"
+    const val PODCAST = "podcast/{subscriptionId}"
     const val SETTINGS = "settings"
     const val HOME_LAYOUT_SETTINGS = "settings/home"
     const val HOME_SECTION = "home_section/{sectionId}"
 
     fun homeSection(sectionId: String) = "home_section/$sectionId"
+
+    fun podcast(subscriptionId: Long) = "podcast/$subscriptionId"
 
     fun album(albumId: String) = "album/$albumId"
 
@@ -321,6 +327,7 @@ private fun FerrotuneAppContent(
                         onOpenStats = { navController.navigate(Routes.STATS) },
                         onOpenReview = { navController.navigate(Routes.REVIEW) },
                         onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) },
+                        onOpenPodcasts = { navController.navigate(Routes.PODCASTS) },
                         accountMenuExtra = { PlaybackClientsMenuSection() },
                     )
                 }
@@ -422,6 +429,18 @@ private fun FerrotuneAppContent(
                 }
                 screen(Routes.DOWNLOADS) {
                     DownloadsScreen(onBack = { navController.popBackStack() })
+                }
+                screen(Routes.PODCASTS) {
+                    PodcastsScreen(
+                        onBack = { navController.popBackStack() },
+                        onOpenPodcast = { navController.navigate(Routes.podcast(it)) },
+                    )
+                }
+                screen(
+                    route = Routes.PODCAST,
+                    arguments = listOf(navArgument("subscriptionId") { type = NavType.LongType }),
+                ) {
+                    PodcastShowScreen(onBack = { navController.popBackStack() })
                 }
                 screen(Routes.SETTINGS) {
                     SettingsScreen(

@@ -16,6 +16,8 @@ The plan below is historical; this section is the current state.
   Home (tiles, sections, account sheet), Library, Search, Playlists (folder
   browser, playlist and smart playlist pages), album/artist/genre/radio
   pages, Favorites, History, Now Playing, the queue panel, Downloads,
+  Podcasts (listening only: Subscriptions and Episodes, resume and progress;
+  adding shows, OPML, search and subscription settings stay on the web),
   Settings, Profile, Your Review, and the Home layout editor. Conventions and
   shared components are documented in `AGENTS.md` ("Native Android
   Modules" and "Native Android UI Conventions").

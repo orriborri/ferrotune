@@ -98,7 +98,9 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -500,12 +502,27 @@ class PlaybackService : MediaSessionService() {
 
     private lateinit var readAhead: ReadAheadLoadControl
 
+    // Podcast resume and progress for the device that owns playback (see PodcastProgressTracker).
+    private val podcastProgress = PodcastProgressTracker(
+        api = ServicePodcastProgressApi { apiClient.getSessionConfigSnapshot() },
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+        // Offline queues cannot reach the server, so they never look up, seek or save.
+        isOwner = { nativeOwnsSession && !isOfflinePlaybackQueue },
+        isPlaying = { player.isPlaying },
+        positionMs = { getAbsolutePlaybackPositionMs() },
+        durationMs = { absoluteDurationMs(currentTrack?.durationMs ?: 0, player.duration, seekTimeOffsetMs) },
+        seekTo = { seek(it) },
+        now = { SystemClock.elapsedRealtime() },
+        notEpisodeSongIds = PodcastProgressTracker.processNotEpisodeSongIds,
+    )
+
     private val progressRunnable = object : Runnable {
         override fun run() {
             if (player.isPlaying) {
                 readAhead.onPlaybackProgress(player.currentMediaItemIndex, player.currentPosition)
                 updateLastKnownGoodPosition()
                 emitProgressEvent()
+                podcastProgress.onProgress()
                 // Track accumulated listen time for scrobbling and history.
                 accrueListenTime(stillPlaying = true)
                 checkScrobble()
@@ -999,6 +1016,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        podcastProgress.onStop()
         val finalSessionConfig = apiClient.getSessionConfigSnapshot()
         Log.d(TAG, "PlaybackService destroyed")
         logPlaybackDiagnostic(
@@ -5212,6 +5230,7 @@ class PlaybackService : MediaSessionService() {
         // another app's sound suppresses playback and later lets it continue.
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (isPlaying) startProgressUpdates() else accrueListenTime(stillPlaying = false)
+            podcastProgress.onPlayingChanged(isPlaying)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -5521,6 +5540,7 @@ class PlaybackService : MediaSessionService() {
                 flushPendingScrobble()
             }
             setCurrentTrack(nextTrack)
+            podcastProgress.onItemChanged(nextTrack?.id)
             applyTrackReplayGain(currentTrack)
             resetScrobbleState()
             invalidateSessionExport()

@@ -79,6 +79,11 @@ import com.ferrotune.core.network.generated.PlaylistMembershipRequest
 import com.ferrotune.core.network.generated.PlaylistMembershipResponse
 import com.ferrotune.core.network.generated.PlaylistSharesResponse
 import com.ferrotune.core.network.generated.PlaylistSongsResponse
+import com.ferrotune.core.network.generated.PodcastEpisodeView
+import com.ferrotune.core.network.generated.PodcastEpisodesResponse
+import com.ferrotune.core.network.generated.PodcastSubscriptionsResponse
+import com.ferrotune.core.network.generated.SavePodcastProgressRequest
+import com.ferrotune.core.network.generated.SetPodcastPlayedRequest
 import com.ferrotune.core.network.generated.PreferencesResponse
 import com.ferrotune.core.network.generated.QueueSuccessResponse
 import com.ferrotune.core.network.generated.RecentPlaylistsResponse
@@ -155,7 +160,40 @@ open class FakeFerrotuneApi(
         { _, _ -> error("unused") },
     private val onImportPlaylist: (ImportPlaylistRequest) -> ImportPlaylistResponse =
         { error("unused") },
+    private val onPodcastSubscriptions: () -> PodcastSubscriptionsResponse = { error("unused") },
+    private val onPodcastEpisodes: (subscriptionId: Long, limit: Int, offset: Int, includeDiscarded: Boolean) -> PodcastEpisodesResponse =
+        { _, _, _, _ -> error("unused") },
+    private val onFetchPodcastEpisode: (episodeId: Long) -> PodcastEpisodeView = { error("unused") },
+    private val onDiscardPodcastEpisode: (episodeId: Long) -> Unit = { error("unused") },
+    private val onSetPodcastEpisodePlayed: (episodeId: Long, played: Boolean) -> PodcastEpisodeView =
+        { _, _ -> error("unused") },
+    private val onPodcastSongEpisode: (songId: String) -> PodcastEpisodeView = { error("unused") },
 ) : FerrotuneApi {
+
+    override suspend fun podcastSubscriptions(): PodcastSubscriptionsResponse = onPodcastSubscriptions()
+
+    override suspend fun podcastEpisodes(
+        subscriptionId: Long,
+        limit: Int,
+        offset: Int,
+        includeDiscarded: Boolean,
+    ): PodcastEpisodesResponse = onPodcastEpisodes(subscriptionId, limit, offset, includeDiscarded)
+
+    override suspend fun fetchPodcastEpisode(episodeId: Long): PodcastEpisodeView = onFetchPodcastEpisode(episodeId)
+
+    override suspend fun discardPodcastEpisode(episodeId: Long) = onDiscardPodcastEpisode(episodeId)
+
+    override suspend fun setPodcastEpisodePlayed(
+        episodeId: Long,
+        request: SetPodcastPlayedRequest,
+    ): PodcastEpisodeView = onSetPodcastEpisodePlayed(episodeId, request.played)
+
+    override suspend fun savePodcastProgress(
+        episodeId: Long,
+        request: SavePodcastProgressRequest,
+    ): PodcastEpisodeView = error("unused")
+
+    override suspend fun podcastSongEpisode(songId: String): PodcastEpisodeView = onPodcastSongEpisode(songId)
 
     override suspend fun login(request: AuthLoginRequest): AuthLoginResponseDto = error("unused")
     var pingResponse = PingResponse(status = "ok", version = "test", pushEnabled = false)

@@ -78,7 +78,12 @@ import com.ferrotune.core.network.generated.PlaylistMembershipRequest
 import com.ferrotune.core.network.generated.PlaylistMembershipResponse
 import com.ferrotune.core.network.generated.PlaylistSharesResponse
 import com.ferrotune.core.network.generated.PlaylistSongsResponse
+import com.ferrotune.core.network.generated.PodcastEpisodeView
+import com.ferrotune.core.network.generated.PodcastEpisodesResponse
+import com.ferrotune.core.network.generated.PodcastSubscriptionsResponse
 import com.ferrotune.core.network.generated.PreferencesResponse
+import com.ferrotune.core.network.generated.SavePodcastProgressRequest
+import com.ferrotune.core.network.generated.SetPodcastPlayedRequest
 import com.ferrotune.core.network.generated.QueueSuccessResponse
 import com.ferrotune.core.network.generated.RecentPlaylistsResponse
 import com.ferrotune.core.network.generated.RemovePlaylistSongsRequest
@@ -533,4 +538,41 @@ interface FerrotuneApi {
         @Path("id") id: String,
         @Body request: MaterializeSmartPlaylistRequest,
     ): MaterializeSmartPlaylistResponse
+
+    /** The caller's Subscriptions and the Podcast Library standing (see `PodcastLibraryState`). */
+    @GET("api/podcasts/subscriptions")
+    suspend fun podcastSubscriptions(): PodcastSubscriptionsResponse
+
+    /** One page of a Subscription's Episodes, newest first; discarded ones only when asked. */
+    @GET("api/podcasts/subscriptions/{id}/episodes")
+    suspend fun podcastEpisodes(
+        @Path("id") subscriptionId: Long,
+        @Query("limit") limit: Int,
+        @Query("offset") offset: Int,
+        @Query("includeDiscarded") includeDiscarded: Boolean,
+    ): PodcastEpisodesResponse
+
+    /** Downloads the Episode for the caller (lifting their own Discard) and returns it with its song. */
+    @POST("api/podcasts/episodes/{id}/fetch")
+    suspend fun fetchPodcastEpisode(@Path("id") episodeId: Long): PodcastEpisodeView
+
+    @POST("api/podcasts/episodes/{id}/discard")
+    suspend fun discardPodcastEpisode(@Path("id") episodeId: Long)
+
+    @PUT("api/podcasts/episodes/{id}/played")
+    suspend fun setPodcastEpisodePlayed(
+        @Path("id") episodeId: Long,
+        @Body request: SetPodcastPlayedRequest,
+    ): PodcastEpisodeView
+
+    /** Saves the resume position; the server marks the Episode Played near its end. */
+    @PUT("api/podcasts/episodes/{id}/progress")
+    suspend fun savePodcastProgress(
+        @Path("id") episodeId: Long,
+        @Body request: SavePodcastProgressRequest,
+    ): PodcastEpisodeView
+
+    /** The Episode behind a Podcast Library song; 404 for music songs. */
+    @GET("api/podcasts/songs/{songId}/episode")
+    suspend fun podcastSongEpisode(@Path("songId") songId: String): PodcastEpisodeView
 }

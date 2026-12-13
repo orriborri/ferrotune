@@ -93,6 +93,7 @@ dependencies {
     implementation(project(":feature:library"))
     implementation(project(":feature:player"))
     implementation(project(":feature:playlists"))
+    implementation(project(":feature:podcasts"))
     implementation(project(":feature:downloads"))
     implementation(project(":feature:settings"))
 
