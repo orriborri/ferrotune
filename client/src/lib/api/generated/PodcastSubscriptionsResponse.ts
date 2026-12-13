@@ -2,4 +2,8 @@
 import type { PodcastLibraryState } from "./PodcastLibraryState";
 import type { PodcastSubscriptionInfo } from "./PodcastSubscriptionInfo";
 
-export type PodcastSubscriptionsResponse = { library: PodcastLibraryState, subscriptions: Array<PodcastSubscriptionInfo>, };
+export type PodcastSubscriptionsResponse = { library: PodcastLibraryState, subscriptions: Array<PodcastSubscriptionInfo>, 
+/**
+ * The caller has Podcast Index credentials, so people search works.
+ */
+personSearch: boolean, };

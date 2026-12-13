@@ -98,6 +98,7 @@ import type { LastfmAuthUrlResponse } from "./generated/LastfmAuthUrlResponse";
 import type { LastfmConfigResponse } from "./generated/LastfmConfigResponse";
 import type { LastfmConnectResponse } from "./generated/LastfmConnectResponse";
 import type { LastfmStatusResponse } from "./generated/LastfmStatusResponse";
+import type { PodcastIndexConfigResponse } from "./generated/PodcastIndexConfigResponse";
 import type { ImportWithTimestampsRequest } from "./generated/ImportWithTimestampsRequest";
 import type { ImportWithTimestampsResponse } from "./generated/ImportWithTimestampsResponse";
 import type { GetPlayCountsRequest } from "./generated/GetPlayCountsRequest";
@@ -891,6 +892,20 @@ export class FerrotuneClient {
 
   async disconnectLastfm(): Promise<LastfmConnectResponse> {
     return this.request("/api/lastfm/disconnect", { method: "POST" });
+  }
+
+  async getPodcastIndexConfig(): Promise<PodcastIndexConfigResponse> {
+    return this.request("/api/podcasts/podcastindex/config");
+  }
+
+  async savePodcastIndexConfig(
+    apiKey: string,
+    apiSecret: string,
+  ): Promise<PodcastIndexConfigResponse> {
+    return this.request("/api/podcasts/podcastindex/config", {
+      method: "PUT",
+      body: JSON.stringify({ apiKey, apiSecret }),
+    });
   }
 
   // Playlist endpoints
@@ -2660,7 +2675,7 @@ export class FerrotuneClient {
     );
   }
 
-  /** Episodes featuring a person; needs Podcast Index (see `ServerFeatures.podcastPersonSearch`). */
+  /** Episodes featuring a person; needs the caller's Podcast Index key (see `PodcastSubscriptionsResponse.personSearch`). */
   async searchPodcastPeople(query: string): Promise<PersonEpisode[]> {
     return this.request(
       buildEndpoint("/api/podcasts/directory/people", { q: query }),

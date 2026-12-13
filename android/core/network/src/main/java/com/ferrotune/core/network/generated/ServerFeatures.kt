@@ -9,5 +9,4 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class ServerFeatures(
     val bliss: Boolean,
-    val podcastPersonSearch: Boolean,
 )

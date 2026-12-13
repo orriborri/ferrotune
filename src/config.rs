@@ -27,9 +27,6 @@ pub const TRANSCODE_CACHE_PATH_ENV: &str = "FERROTUNE_TRANSCODE_CACHE_PATH";
 /// Environment variable for the maximum transcode cache size in MiB.
 pub const TRANSCODE_CACHE_MAX_MB_ENV: &str = "FERROTUNE_TRANSCODE_CACHE_MAX_MB";
 
-/// Podcast Index API key and secret. Both must be set to use Podcast Index.
-pub const PODCASTINDEX_KEY_ENV: &str = "FERROTUNE_PODCASTINDEX_KEY";
-pub const PODCASTINDEX_SECRET_ENV: &str = "FERROTUNE_PODCASTINDEX_SECRET";
 /// Host overrides for the podcast lookups. Tests point them at a local server.
 pub const ITUNES_BASE_URL_ENV: &str = "FERROTUNE_ITUNES_BASE_URL";
 pub const PODCASTINDEX_BASE_URL_ENV: &str = "FERROTUNE_PODCASTINDEX_BASE_URL";
@@ -132,33 +129,17 @@ pub struct CacheConfig {
     pub max_transcode_size_mb: u64,
 }
 
-/// Where the podcast directories live.
+/// Where the podcast directories live. Podcast Index credentials are per user.
 #[derive(Debug, Clone)]
 pub struct PodcastConfig {
-    /// Podcast Index credentials; `None` means the iTunes Search API is used.
-    pub podcast_index: Option<PodcastIndexCredentials>,
     pub itunes_base_url: String,
     pub podcast_index_base_url: String,
     pub yle_feeds_base_url: String,
 }
 
-#[derive(Clone)]
-pub struct PodcastIndexCredentials {
-    pub key: String,
-    pub secret: String,
-}
-
-impl std::fmt::Debug for PodcastIndexCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PodcastIndexCredentials")
-            .finish_non_exhaustive()
-    }
-}
-
 impl Default for PodcastConfig {
     fn default() -> Self {
         Self {
-            podcast_index: None,
             itunes_base_url: "https://itunes.apple.com".to_string(),
             podcast_index_base_url: "https://api.podcastindex.org".to_string(),
             yle_feeds_base_url: "https://feeds.yle.fi".to_string(),
@@ -174,10 +155,6 @@ impl PodcastConfig {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
         };
-        if let (Some(key), Some(secret)) = (env(PODCASTINDEX_KEY_ENV), env(PODCASTINDEX_SECRET_ENV))
-        {
-            self.podcast_index = Some(PodcastIndexCredentials { key, secret });
-        }
         if let Some(url) = env(ITUNES_BASE_URL_ENV) {
             self.itunes_base_url = url;
         }

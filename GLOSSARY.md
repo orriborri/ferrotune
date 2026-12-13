@@ -10,7 +10,7 @@ A podcast's RSS source, identified by its URL. One Feed exists per URL on a serv
 _Avoid_: Podcast (when meaning the source), channel
 
 **Podcast Directory**:
-A searchable catalogue of Feeds outside the server: Podcast Index when configured, Apple Podcasts otherwise.
+A searchable catalogue of Feeds outside the server: Podcast Index when the caller has a key of their own, Apple Podcasts otherwise.
 _Avoid_: Catalog, provider
 
 **Show Link**:

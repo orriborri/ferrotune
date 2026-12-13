@@ -385,6 +385,37 @@ pub async fn update_lastfm_config(
     Ok(())
 }
 
+pub async fn get_podcastindex_config(
+    database: &Database,
+    user_id: i64,
+) -> Result<Option<(Option<String>, Option<String>)>> {
+    let model = entity::users::Entity::find_by_id(user_id)
+        .one(database.conn())
+        .await?;
+    Ok(model.map(|row| (row.podcastindex_api_key, row.podcastindex_api_secret)))
+}
+
+pub async fn update_podcastindex_config(
+    database: &Database,
+    user_id: i64,
+    api_key: &str,
+    api_secret: &str,
+) -> Result<()> {
+    entity::users::Entity::update_many()
+        .col_expr(
+            entity::users::Column::PodcastindexApiKey,
+            sea_orm::sea_query::Expr::value(api_key.to_string()),
+        )
+        .col_expr(
+            entity::users::Column::PodcastindexApiSecret,
+            sea_orm::sea_query::Expr::value(api_secret.to_string()),
+        )
+        .filter(entity::users::Column::Id.eq(user_id))
+        .exec(database.conn())
+        .await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // User preferences
 // ---------------------------------------------------------------------------

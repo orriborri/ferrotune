@@ -7,8 +7,4 @@ export type ServerFeatures = {
 /**
  * Whether bliss audio analysis (song similarity) is available.
  */
-bliss: boolean, 
-/**
- * Whether the podcast person search is available (Podcast Index is configured).
- */
-podcastPersonSearch: boolean, };
+bliss: boolean, };

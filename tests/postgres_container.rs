@@ -527,6 +527,21 @@ fn test_postgres_seaorm_entities_round_trip() {
         .insert(conn)
         .await
         .unwrap();
+        // Podcast Index credentials are two columns on users.
+        ferrotune::db::repo::users::update_podcastindex_config(
+            &database,
+            subscriber.id,
+            "pg-key",
+            "pg-secret",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ferrotune::db::repo::users::get_podcastindex_config(&database, subscriber.id)
+                .await
+                .unwrap(),
+            Some((Some("pg-key".to_string()), Some("pg-secret".to_string())))
+        );
         let subscription = podcasts::create_subscription(
             &database,
             subscriber.id,

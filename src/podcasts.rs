@@ -20,7 +20,7 @@ use ts_rs::TS;
 
 use crate::api::common::tag_io::{update_tags, CoverArtAction};
 use crate::api::tags::TagEntry;
-use crate::config::{PodcastConfig, PodcastIndexCredentials};
+use crate::config::PodcastConfig;
 use crate::db::repo::podcasts::{
     self, EpisodeUserState, PodcastEpisode, PodcastFeed, PodcastSubscription,
 };
@@ -597,6 +597,20 @@ struct ItunesShow {
     artwork_url100: Option<String>,
 }
 
+/// A user's Podcast Index API key and secret. Both are needed to sign requests.
+#[derive(Clone)]
+pub struct PodcastIndexCredentials {
+    pub key: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for PodcastIndexCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PodcastIndexCredentials")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct PodcastIndexFeeds {
     #[serde(default)]
@@ -769,14 +783,15 @@ async fn podcast_index_get<T: serde::de::DeserializeOwned>(
     .await
 }
 
-/// Shows matching `term`: Podcast Index when configured, else the iTunes Search
-/// API. Results without a feed URL are dropped.
+/// Shows matching `term`: Podcast Index with the caller's credentials when they
+/// have both, else the iTunes Search API. Results without a feed URL are dropped.
 pub async fn search_directory(
     http: &reqwest::Client,
     config: &PodcastConfig,
+    credentials: Option<&PodcastIndexCredentials>,
     term: &str,
 ) -> Result<Vec<DirectoryShow>, String> {
-    let shows = if let Some(credentials) = &config.podcast_index {
+    let shows = if let Some(credentials) = credentials {
         let found: PodcastIndexFeeds =
             podcast_index_get(http, config, credentials, "search/byterm", term).await?;
         found

@@ -221,7 +221,10 @@ export default function PodcastsPage() {
 
       {data && data.library !== "notChosen" && (
         <div className="px-4 lg:px-6 pt-4">
-          <PodcastSearch subscriptions={data.subscriptions} />
+          <PodcastSearch
+            subscriptions={data.subscriptions}
+            personSearch={data.personSearch}
+          />
         </div>
       )}
 

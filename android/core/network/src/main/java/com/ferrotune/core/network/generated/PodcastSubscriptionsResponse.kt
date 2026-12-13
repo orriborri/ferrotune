@@ -10,4 +10,5 @@ import kotlinx.serialization.Serializable
 data class PodcastSubscriptionsResponse(
     val library: PodcastLibraryState,
     val subscriptions: List<PodcastSubscriptionInfo>,
+    val personSearch: Boolean,
 )

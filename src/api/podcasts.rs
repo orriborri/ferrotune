@@ -11,6 +11,7 @@ use crate::db::repo::podcasts::{
 use crate::db::repo::users as users_repo;
 use crate::db::Database;
 use crate::error::{Error, FerrotuneApiError, FerrotuneApiResult};
+use crate::podcasts::PodcastIndexCredentials;
 use axum::body::Body;
 use axum::extract::Query;
 use axum::{
@@ -68,6 +69,8 @@ pub enum PodcastLibraryState {
 pub struct PodcastSubscriptionsResponse {
     pub library: PodcastLibraryState,
     pub subscriptions: Vec<PodcastSubscriptionInfo>,
+    /// The caller has Podcast Index credentials, so people search works.
+    pub person_search: bool,
 }
 
 /// One of the caller's subscriptions, with its feed's metadata. The feed URL
@@ -256,9 +259,72 @@ pub async fn list_subscriptions(
     {
         subscriptions.push(describe(&state.database, subscription).await?);
     }
+    let person_search = caller_podcast_index_credentials(&state, &user)
+        .await?
+        .is_some();
     Ok(Json(PodcastSubscriptionsResponse {
         library,
         subscriptions,
+        person_search,
+    }))
+}
+
+/// The caller's Podcast Index credentials, when both are set.
+async fn caller_podcast_index_credentials(
+    state: &AppState,
+    user: &AuthenticatedUser,
+) -> FerrotuneApiResult<Option<PodcastIndexCredentials>> {
+    let row = users_repo::get_podcastindex_config(&state.database, user.user_id).await?;
+    Ok(row.and_then(|(key, secret)| {
+        Some(PodcastIndexCredentials {
+            key: key.filter(|key| !key.is_empty())?,
+            secret: secret.filter(|secret| !secret.is_empty())?,
+        })
+    }))
+}
+
+/// Podcast Index API key and secret, as the caller's settings hold them.
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct PodcastIndexConfigResponse {
+    pub api_key: String,
+    pub api_secret: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavePodcastIndexConfigRequest {
+    pub api_key: String,
+    pub api_secret: String,
+}
+
+/// GET /api/podcasts/podcastindex/config - the caller's Podcast Index credentials.
+pub async fn get_podcastindex_config(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+) -> FerrotuneApiResult<Json<PodcastIndexConfigResponse>> {
+    let row = users_repo::get_podcastindex_config(&state.database, user.user_id).await?;
+    let (api_key, api_secret) = row.unwrap_or((None, None));
+    Ok(Json(PodcastIndexConfigResponse {
+        api_key: api_key.unwrap_or_default(),
+        api_secret: api_secret.unwrap_or_default(),
+    }))
+}
+
+/// PUT /api/podcasts/podcastindex/config - save the caller's Podcast Index credentials.
+pub async fn save_podcastindex_config(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SavePodcastIndexConfigRequest>,
+) -> FerrotuneApiResult<Json<PodcastIndexConfigResponse>> {
+    let api_key = req.api_key.trim();
+    let api_secret = req.api_secret.trim();
+    users_repo::update_podcastindex_config(&state.database, user.user_id, api_key, api_secret)
+        .await?;
+    Ok(Json(PodcastIndexConfigResponse {
+        api_key: api_key.to_string(),
+        api_secret: api_secret.to_string(),
     }))
 }
 
@@ -890,22 +956,28 @@ pub async fn search_directory(
     if term.is_empty() {
         return Ok(Json(Vec::new()));
     }
+    let credentials = caller_podcast_index_credentials(&state, &user).await?;
     let http = crate::podcasts::http_client();
-    let shows = crate::podcasts::search_directory(&http, &state.config.podcasts, term)
-        .await
-        .map_err(Error::BadGateway)?;
+    let shows = crate::podcasts::search_directory(
+        &http,
+        &state.config.podcasts,
+        credentials.as_ref(),
+        term,
+    )
+    .await
+    .map_err(Error::BadGateway)?;
     Ok(Json(shows))
 }
 
 /// GET /api/podcasts/directory/people?q= - Episodes featuring a person. Needs
-/// Podcast Index, so without its credentials this is a 404 that clients use to
-/// hide the feature.
+/// the caller's Podcast Index credentials, so without them this is a 404 that
+/// clients use to hide the feature (`personSearch` on the subscriptions listing).
 pub async fn search_people(
     user: AuthenticatedUser,
     State(state): State<Arc<AppState>>,
     Query(params): Query<PodcastSearchParams>,
 ) -> FerrotuneApiResult<Json<Vec<crate::podcasts::PersonEpisode>>> {
-    let Some(credentials) = &state.config.podcasts.podcast_index else {
+    let Some(credentials) = caller_podcast_index_credentials(&state, &user).await? else {
         return Err(Error::NotFound("Podcast person search isn't configured".to_string()).into());
     };
     require_podcast_library(&state, &user).await?;
@@ -914,7 +986,7 @@ pub async fn search_people(
         return Ok(Json(Vec::new()));
     }
     let http = crate::podcasts::http_client();
-    let people = crate::podcasts::search_people(&http, &state.config.podcasts, credentials, term)
+    let people = crate::podcasts::search_people(&http, &state.config.podcasts, &credentials, term)
         .await
         .map_err(Error::BadGateway)?;
     Ok(Json(people))

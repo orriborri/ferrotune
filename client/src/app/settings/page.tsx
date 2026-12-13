@@ -3,6 +3,7 @@ import { useAtom } from "jotai";
 import { useTheme } from "next-themes";
 import { useQuery } from "@tanstack/react-query";
 import { LastfmCard } from "./lastfm-card";
+import { PodcastIndexCard } from "./podcastindex-card";
 import { motion } from "motion/react";
 import {
   Settings as SettingsIcon,
@@ -1868,6 +1869,9 @@ export default function SettingsPage() {
 
         {/* Last.fm Scrobbling */}
         <LastfmCard />
+
+        {/* Podcast Index */}
+        <PodcastIndexCard />
 
         {/* About */}
         <motion.div

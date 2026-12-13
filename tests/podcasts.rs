@@ -2259,20 +2259,25 @@ fn album_artist_and_playlist_views_hide_a_show_from_users_who_do_not_want_it() {
 }
 
 /// The podcast environment for a test server. Every directory and Yle call goes
-/// to the feed server; Podcast Index credentials are set empty unless given, so a
-/// developer's own keys never reach a test.
-fn directory_env(feeds: &FeedServer, podcast_index: Option<(&str, &str)>) -> TestServerConfig {
-    let (key, secret) = podcast_index.unwrap_or(("", ""));
+/// to the feed server.
+fn directory_env(feeds: &FeedServer) -> TestServerConfig {
     TestServerConfig {
         env: vec![
             ("FERROTUNE_ITUNES_BASE_URL".into(), feeds.base.clone()),
             ("FERROTUNE_PODCASTINDEX_BASE_URL".into(), feeds.base.clone()),
             ("FERROTUNE_YLE_FEEDS_BASE_URL".into(), feeds.base.clone()),
-            ("FERROTUNE_PODCASTINDEX_KEY".into(), key.into()),
-            ("FERROTUNE_PODCASTINDEX_SECRET".into(), secret.into()),
         ],
         ..Default::default()
     }
+}
+
+/// Saves the Podcast Index credentials of the API's user.
+fn set_podcast_index(api: &Api, key: &str, secret: &str) {
+    let saved = api.put(
+        "podcasts/podcastindex/config",
+        json!({ "apiKey": key, "apiSecret": secret }),
+    );
+    assert_eq!(saved.status(), 200);
 }
 
 /// A user who can subscribe, with a Podcast Library chosen. Returns the user's API.
@@ -2325,7 +2330,7 @@ fn hex_sha1(text: &str) -> String {
 fn show_links_subscribe_through_apple_and_yle() {
     let feeds = spawn_feed_server();
     let feed_url = feeds.url("/feed.xml");
-    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
     let listener = listener_api(&server, "link-listener");
 
     // Apple's lookup gives the RSS feed; the `?i=` episode parameter is ignored.
@@ -2369,7 +2374,7 @@ fn an_apple_show_without_a_feed_url_is_a_bad_request() {
         "/lookup?id=555&entity=podcast",
         json!({ "resultCount": 1, "results": [{ "trackName": "Private show" }] }),
     );
-    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
     let listener = listener_api(&server, "private-listener");
 
     let response = listener.post(
@@ -2401,7 +2406,7 @@ fn directory_search_uses_itunes_without_podcast_index_and_drops_shows_without_a_
             ]
         }),
     );
-    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
     let listener = listener_api(&server, "directory-listener");
 
     let found = listener.get("podcasts/directory/search?q=news");
@@ -2426,9 +2431,9 @@ fn directory_search_signs_podcast_index_requests() {
             ]
         }),
     );
-    let server = TestServer::with_config(directory_env(&feeds, Some(("pi-key", "pi-secret"))))
-        .expect("server starts");
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
     let listener = listener_api(&server, "index-listener");
+    set_podcast_index(&listener, "pi-key", "pi-secret");
 
     let found = listener.get("podcasts/directory/search?q=news");
     assert_eq!(found.status(), 200);
@@ -2449,7 +2454,7 @@ fn directory_search_signs_podcast_index_requests() {
 #[test]
 fn people_search_is_a_404_without_podcast_index_credentials() {
     let feeds = spawn_feed_server();
-    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
     let listener = listener_api(&server, "people-listener");
 
     assert_eq!(
@@ -2476,9 +2481,9 @@ fn people_search_returns_episodes_signed_for_podcast_index() {
             }]
         }),
     );
-    let server = TestServer::with_config(directory_env(&feeds, Some(("pi-key", "pi-secret"))))
-        .expect("server starts");
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
     let listener = listener_api(&server, "people-listener");
+    set_podcast_index(&listener, "pi-key", "pi-secret");
 
     let found = listener.get("podcasts/directory/people?q=jane");
     assert_eq!(found.status(), 200);
@@ -2494,6 +2499,116 @@ fn people_search_returns_episodes_signed_for_podcast_index() {
         headers["authorization"],
         hex_sha1(&format!("pi-keypi-secret{}", headers["x-auth-date"]))
     );
+}
+
+#[test]
+fn podcast_index_credentials_are_per_user_and_round_trip() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
+    let alice = listener_api(&server, "pi-alice");
+    admin_api(&server).create_user("pi-bob");
+    let bob = user_api(&server, "pi-bob");
+
+    let empty = alice.get("podcasts/podcastindex/config");
+    assert_eq!(empty.status(), 200);
+    let empty = empty.json::<Value>().unwrap();
+    assert_eq!(empty["apiKey"], "");
+    assert_eq!(empty["apiSecret"], "");
+    assert_eq!(
+        alice.get("podcasts/subscriptions").json::<Value>().unwrap()["personSearch"],
+        false
+    );
+
+    // Saved values are trimmed.
+    set_podcast_index(&alice, "  alice-key ", " alice-secret\n");
+    let saved = alice
+        .get("podcasts/podcastindex/config")
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(saved["apiKey"], "alice-key");
+    assert_eq!(saved["apiSecret"], "alice-secret");
+    assert_eq!(
+        alice.get("podcasts/subscriptions").json::<Value>().unwrap()["personSearch"],
+        true
+    );
+
+    // Bob's credentials are his own: Alice's key stays hers.
+    let bobs = bob
+        .get("podcasts/podcastindex/config")
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(bobs["apiKey"], "");
+    assert_eq!(
+        bob.get("podcasts/subscriptions").json::<Value>().unwrap()["personSearch"],
+        false
+    );
+    assert_eq!(bob.get("podcasts/directory/people?q=jane").status(), 404);
+}
+
+#[test]
+fn directory_search_uses_the_callers_podcast_index_key_or_itunes() {
+    let feeds = spawn_feed_server();
+    feeds.respond_json(
+        "/api/1.0/search/byterm?q=news",
+        json!({ "status": "true", "feeds": [{ "title": "Index News", "url": feeds.url("/feed.xml") }] }),
+    );
+    feeds.respond_json(
+        "/search?media=podcast&term=news",
+        json!({ "resultCount": 1, "results": [{ "collectionName": "Apple News", "feedUrl": feeds.url("/feed.xml") }] }),
+    );
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
+    let alice = listener_api(&server, "dir-alice");
+    admin_api(&server).create_user("dir-bob");
+    let bob = user_api(&server, "dir-bob");
+    set_podcast_index(&alice, "alice-key", "alice-secret");
+
+    let indexed = alice
+        .get("podcasts/directory/search?q=news")
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(indexed[0]["title"], "Index News");
+    let headers = feeds.last_headers("/api/1.0/search/byterm?q=news");
+    assert_eq!(headers["x-auth-key"], "alice-key");
+    assert_eq!(
+        headers["authorization"],
+        hex_sha1(&format!("alice-keyalice-secret{}", headers["x-auth-date"]))
+    );
+
+    // Bob has no key of his own, so his search is iTunes and sends no Podcast Index headers.
+    let itunes = bob
+        .get("podcasts/directory/search?q=news")
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(itunes[0]["title"], "Apple News");
+    assert!(!feeds
+        .last_headers("/search?media=podcast&term=news")
+        .contains_key("x-auth-key"));
+
+    // A key without a secret is not a Podcast Index account: iTunes again.
+    set_podcast_index(&alice, "alice-key", "");
+    let partial = alice
+        .get("podcasts/directory/search?q=news")
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(partial[0]["title"], "Apple News");
+
+    // Clearing both fields turns people search off and directory search back to iTunes.
+    set_podcast_index(&alice, "alice-key", "alice-secret");
+    assert_eq!(
+        alice.get("podcasts/subscriptions").json::<Value>().unwrap()["personSearch"],
+        true
+    );
+    set_podcast_index(&alice, "", "");
+    assert_eq!(
+        alice.get("podcasts/subscriptions").json::<Value>().unwrap()["personSearch"],
+        false
+    );
+    assert_eq!(alice.get("podcasts/directory/people?q=jane").status(), 404);
+    let cleared = alice
+        .get("podcasts/directory/search?q=news")
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(cleared[0]["title"], "Apple News");
 }
 
 #[test]
@@ -2514,7 +2629,7 @@ fn show_notes_search_returns_only_the_callers_own_subscriptions() {
         "/other.xml",
         notes_show(&feeds.base, "Other Show", &[("Other", "needle too")]),
     );
-    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
     let admin = admin_api(&server);
     let folder_id = temp_music_folder(&admin, "notes");
     choose_podcast_library(&admin, folder_id);
@@ -2563,7 +2678,7 @@ fn show_notes_search_returns_only_the_callers_own_subscriptions() {
 #[test]
 fn a_yle_link_to_something_that_is_not_a_series_is_a_bad_request() {
     let feeds = spawn_feed_server();
-    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let server = TestServer::with_config(directory_env(&feeds)).expect("server starts");
     let listener = listener_api(&server, "yle-listener");
 
     // Nothing is published at this series feed, so it answers 404.

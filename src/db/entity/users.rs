@@ -24,6 +24,10 @@ pub struct Model {
     pub lastfm_session_key: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub lastfm_username: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub podcastindex_api_key: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub podcastindex_api_secret: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

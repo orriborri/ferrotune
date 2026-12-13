@@ -1,11 +1,9 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { useAtomValue } from "jotai";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Podcast, Search } from "lucide-react";
 import { toast } from "sonner";
 import { getClient } from "@/lib/api/client";
-import { serverConnectionAtom } from "@/lib/store/auth";
 import { useDebounce } from "@/lib/hooks/use-debounce";
 import type { PodcastSubscriptionInfo } from "@/lib/api/generated/PodcastSubscriptionInfo";
 import { Badge } from "@/components/ui/badge";
@@ -16,26 +14,18 @@ import { formatPodcastDate } from "@/components/podcasts/format";
 
 interface PodcastSearchProps {
   subscriptions: PodcastSubscriptionInfo[];
+  /** The caller has Podcast Index credentials, so people search is available. */
+  personSearch: boolean;
 }
 
 /** Searches Show Notes of the caller's Subscriptions, and people when Podcast Index is configured. */
-export function PodcastSearch({ subscriptions }: PodcastSearchProps) {
+export function PodcastSearch({
+  subscriptions,
+  personSearch,
+}: PodcastSearchProps) {
   const queryClient = useQueryClient();
-  const serverConnection = useAtomValue(serverConnectionAtom);
   const [input, setInput] = useState("");
   const term = useDebounce(input.trim(), 300);
-
-  const { data: features } = useQuery({
-    queryKey: ["serverFeatures", serverConnection?.serverUrl ?? "local"],
-    queryFn: async () => {
-      const client = getClient();
-      if (!client) throw new Error("Not connected");
-      return client.getFeatures();
-    },
-    retry: false,
-    staleTime: Number.POSITIVE_INFINITY,
-  });
-  const personSearch = features?.podcastPersonSearch ?? false;
 
   const episodes = useQuery({
     queryKey: ["podcasts", "search", term],
