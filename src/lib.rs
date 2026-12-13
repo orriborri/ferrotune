@@ -5,6 +5,7 @@
 
 pub mod analysis;
 pub mod api;
+pub mod audiobookshelf;
 #[cfg(feature = "bliss")]
 pub mod bliss;
 pub mod config;

@@ -282,25 +282,17 @@ async fn subscribe(
     let feed = crate::podcasts::add_feed(database, &http, &feed_url)
         .await
         .map_err(Error::InvalidRequest)?;
-    if podcasts::find_subscription(database, user_id, feed.id)
-        .await?
-        .is_some()
-    {
-        return Err(Error::Conflict(format!("Already subscribed to {feed_url}")).into());
-    }
-    podcasts::record_check(database, feed.id, None).await?;
-    let subscription = podcasts::create_subscription(
+    let subscription = crate::podcasts::subscribe_feed(
         database,
+        &feed,
         user_id,
-        feed.id,
         retention.as_str(),
         rolling_count,
         backlog_count,
         &labels,
     )
-    .await?;
-    // Wanted rows first, so the caller can stream its Song at once; the download follows.
-    crate::podcasts::refresh_wanted(database, feed.id).await?;
+    .await?
+    .ok_or_else(|| Error::Conflict(format!("Already subscribed to {feed_url}")))?;
     crate::podcasts::spawn_reconcile(database.clone(), feed.id);
     Ok(subscription)
 }

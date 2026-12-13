@@ -68,6 +68,24 @@ FERROTUNE_DATABASE_URL="postgres://ferrotune:ferrotune@localhost:5432/ferrotune"
 
 For the full environment variable reference, see [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
 
+### Importing podcasts from Audiobookshelf
+
+One-off: moves a user's podcasts and listening progress from Audiobookshelf. Run it where the server runs (same `FERROTUNE_DATABASE_URL`), with the Podcast Library already chosen:
+
+```bash
+ferrotune import-audiobookshelf \
+  --abs-db /path/to/absdatabase.sqlite \
+  --user <ferrotune username> \
+  [--abs-user <audiobookshelf username>]
+```
+
+Nothing is copied. Each show is subscribed (Archive, no backlog), and its episodes are marked fetched. Downloads start at the server's next check, which also runs when the server starts, or when a subscriber checks a show.
+
+- Safe while Audiobookshelf is running. The command reads a private snapshot (`VACUUM INTO` a 0600 file in the temp directory, removed afterwards), so it never writes to the Audiobookshelf database.
+- Run it again as often as you like. Episodes and progress that ferrotune already holds are left as they are, so a rerun changes nothing.
+- Time: feeds are fetched one after another, so the run takes about one feed fetch per show plus a database write per episode. This is an estimate, not a measurement on a large library; time the first run.
+- `--abs-user` is needed only when Audiobookshelf has several users.
+
 ## Development
 
 Make sure to have `nix` installed. You can install it from [here](https://nixos.org/download.html).

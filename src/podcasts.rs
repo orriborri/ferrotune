@@ -856,6 +856,40 @@ pub async fn add_feed(
     store_fetched(database, None, &parsed, &target).await
 }
 
+/// Subscribes `user_id` to a Feed that is already stored, and makes its
+/// Episodes Wanted. Downloads nothing. `None` when the user already has a
+/// Subscription to it, which is left as it is.
+pub async fn subscribe_feed(
+    database: &Database,
+    feed: &PodcastFeed,
+    user_id: i64,
+    retention: &str,
+    rolling_count: Option<i64>,
+    backlog_count: Option<i64>,
+    labels: &[String],
+) -> crate::error::Result<Option<PodcastSubscription>> {
+    if podcasts::find_subscription(database, user_id, feed.id)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    podcasts::record_check(database, feed.id, None).await?;
+    let subscription = podcasts::create_subscription(
+        database,
+        user_id,
+        feed.id,
+        retention,
+        rolling_count,
+        backlog_count,
+        labels,
+    )
+    .await?;
+    // Wanted rows first, so the caller can stream its Song at once; the download follows.
+    refresh_wanted(database, feed.id).await?;
+    Ok(Some(subscription))
+}
+
 /// Fetches a known Feed and stores its metadata and Episodes, following a
 /// move. Downloads nothing. Returns the Feed the content ended up in.
 pub async fn check_feed(
@@ -998,7 +1032,12 @@ pub async fn reconcile_feed(
     }
     for episode in downloads {
         if let Err(error) = download_episode(database, http, &folder, &feed, episode).await {
-            tracing::warn!("Podcast episode {} failed: {error}", episode.audio_url);
+            tracing::warn!(
+                "Podcast episode {} (id {}) failed: {}",
+                episode.title,
+                episode.id,
+                redact_urls(&error)
+            );
             first_error.get_or_insert(error);
         }
     }
@@ -1211,9 +1250,40 @@ async fn remove_song(
         .map_err(|e| format!("Failed to remove {relative} from the library: {e}"))
 }
 
+/// Reduces every http(s) URL in `text` to `scheme://host[:port]`. Feed and
+/// enclosure URLs carry tokens in their paths and queries, so no error text
+/// that is stored or logged keeps them.
+pub fn redact_urls(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = ["http://", "https://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        out.push_str(&rest[..start]);
+        let end = rest[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'' | '<' | '>'))
+            .map_or(rest.len(), |offset| start + offset);
+        let url = &rest[start..end];
+        let scheme_len = if url.starts_with("https://") { 8 } else { 7 };
+        let after_scheme = &url[scheme_len..];
+        let authority = &after_scheme[..after_scheme
+            .find(['/', '?', '#', ')'])
+            .unwrap_or(after_scheme.len())];
+        // Drops any `user:password@` in front of the host.
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        out.push_str(&url[..scheme_len]);
+        out.push_str(host);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Records a check's outcome on the Feed: the time, and the first error.
 async fn record_outcome(database: &Database, feed_id: i64, outcome: Result<(), String>) {
-    let error = outcome.err();
+    let error = outcome.err().map(|error| redact_urls(&error));
     if let Err(db_error) = podcasts::record_check(database, feed_id, error.as_deref()).await {
         tracing::warn!("Failed to record podcast check for feed {feed_id}: {db_error}");
     }
@@ -1238,6 +1308,7 @@ pub fn spawn_reconcile(database: Database, feed_id: i64) {
     tokio::spawn(async move {
         let http = http_client();
         if let Err(error) = reconcile_feed(&database, &http, feed_id).await {
+            let error = redact_urls(&error);
             if let Err(db_error) = podcasts::record_error(&database, feed_id, &error).await {
                 tracing::warn!("Failed to record podcast error for feed {feed_id}: {db_error}");
             }
@@ -2111,5 +2182,27 @@ mod sync_tests {
         // The first call reserved (2) with its partial file, so the second gets (3).
         assert_eq!(second.file_name().unwrap(), "2025-12-01 Hello (3).mp3");
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_urls;
+
+    #[test]
+    fn urls_are_reduced_to_scheme_and_host() {
+        assert_eq!(
+            redact_urls("Failed to fetch feed: 404 (https://h.example/private/abc123/feed.xml?token=secret)"),
+            "Failed to fetch feed: 404 (https://h.example)"
+        );
+        assert_eq!(
+            redact_urls("new feed URL http://h.example:8080/a/b?k=v#x failed: timed out"),
+            "new feed URL http://h.example:8080 failed: timed out"
+        );
+        assert_eq!(
+            redact_urls("Request to https://user:pw@h.example/x failed"),
+            "Request to https://h.example failed"
+        );
+        assert_eq!(redact_urls("no url here"), "no url here");
     }
 }

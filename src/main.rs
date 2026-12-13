@@ -2,7 +2,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use ferrotune::{config, db, error, password, scanner};
+use std::path::PathBuf;
+
+use ferrotune::{audiobookshelf, config, db, error, password, scanner};
 
 /// Ferrotune music server
 #[derive(Parser)]
@@ -63,6 +65,22 @@ enum Commands {
         /// Make this user an admin
         #[arg(long)]
         admin: bool,
+    },
+
+    /// Import an Audiobookshelf user's podcasts and their progress. Copies no
+    /// audio: the server's hourly check downloads the episodes.
+    ImportAudiobookshelf {
+        /// Path to Audiobookshelf's absdatabase.sqlite
+        #[arg(long)]
+        abs_db: PathBuf,
+
+        /// Ferrotune username to subscribe
+        #[arg(long)]
+        user: String,
+
+        /// Audiobookshelf username whose progress to import (needed when there are several)
+        #[arg(long)]
+        abs_user: Option<String>,
     },
 
     /// Set a user's password
@@ -158,6 +176,15 @@ async fn main() -> Result<()> {
                     error::Error::NotFound(format!("User '{}' not found", username)).into(),
                 );
             }
+            return Ok(());
+        }
+        Some(Commands::ImportAudiobookshelf {
+            abs_db,
+            user,
+            abs_user,
+        }) => {
+            let report = audiobookshelf::import(&pool, &abs_db, &user, abs_user.as_deref()).await?;
+            print!("{}", report.render());
             return Ok(());
         }
         Some(Commands::Serve { host, port }) => {

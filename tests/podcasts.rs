@@ -2880,3 +2880,290 @@ fn the_listing_says_whether_the_podcast_library_is_ready_unset_or_refused() {
         .is_success());
     assert_eq!(library_state(&listener), "noAccess");
 }
+
+/// A feed whose items carry explicit guids: `(guid, title, day of December 2025, audio path)`.
+fn guid_show_xml(base: &str, items: &[(&str, &str, u32, &str)]) -> String {
+    let items: String = items
+        .iter()
+        .map(|(guid, title, day, path)| {
+            format!(
+                r#"<item><title>{title}</title><guid>{guid}</guid><pubDate>{day:02} Dec 2025 10:00:00 GMT</pubDate><enclosure url="{base}{path}" type="audio/mpeg" length="1"/></item>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0"?>
+<rss version="2.0"><channel><title>ABS Show</title>{items}</channel></rss>"#
+    )
+}
+
+/// Runs `statements` against the SQLite file at `path`, creating it.
+fn run_sqlite(path: &Path, statements: &[String]) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true);
+            let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+            for statement in statements {
+                sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            pool.close().await;
+        });
+}
+
+/// Runs the `import-audiobookshelf` command against the test server's database.
+fn run_abs_import(server: &TestServer, abs_db: &Path, username: &str) -> std::process::Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ferrotune"));
+    server.prepare_command(&mut command);
+    command
+        .arg("import-audiobookshelf")
+        .arg("--abs-db")
+        .arg(abs_db)
+        .arg("--user")
+        .arg(username)
+        .output()
+        .unwrap()
+}
+
+/// The `user_id`'s episode state column for the episode with `guid`.
+fn abs_state(server: &TestServer, user_id: i64, guid: &str, column: &str) -> Option<i64> {
+    sql_scalar(
+        server,
+        &format!(
+            "SELECT s.{column} FROM podcast_episode_user_states s \
+             JOIN podcast_episodes e ON e.id = s.episode_id \
+             WHERE s.user_id = {user_id} AND e.guid = '{guid}'"
+        ),
+    )
+}
+
+#[test]
+fn audiobookshelf_import_subscribes_links_episodes_and_progress_and_reruns_cleanly() {
+    let feeds = spawn_feed_server();
+    let base = feeds.url("");
+    feeds.publish(
+        "/abs-show.xml",
+        guid_show_xml(
+            &base,
+            &[
+                ("feed-guid-1", "Matched By Guid", 1, "/abs-1.mp3"),
+                ("feed-guid-2", "Matched By Url", 2, "/abs-2.mp3"),
+                ("feed-guid-3", "Matched By Title", 3, "/abs-3.mp3"),
+            ],
+        ),
+    );
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    // The folder comes first: a user only gets access to folders that exist when created.
+    let folder_id = temp_music_folder(&admin, "abs-import");
+    let user_id = admin.create_user("abs-listener");
+
+    let abs_db = std::env::temp_dir().join(format!("abs-import-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&abs_db);
+    let abs_feed = feeds.url("/abs-show.xml");
+    let secret_feed = feeds.url("/missing.xml?token=secret-token");
+    let gone_audio = feeds.url("/gone.mp3");
+    run_sqlite(
+        &abs_db,
+        &[
+            "CREATE TABLE users (id TEXT, username TEXT, type TEXT)".to_string(),
+            "INSERT INTO users VALUES ('abs-root', 'root', 'root')".to_string(),
+            "CREATE TABLE podcasts (id TEXT, title TEXT, author TEXT, feedURL TEXT)".to_string(),
+            format!(
+                "INSERT INTO podcasts (id, title, feedURL) VALUES \
+                 ('pod-broken', 'AAA Broken Show', '{secret_feed}'), ('pod-abs', 'ABS Show', '{abs_feed}')"
+            ),
+            "CREATE TABLE podcastEpisodes (id TEXT, podcastId TEXT, title TEXT, description TEXT, \
+             pubDate TEXT, publishedAt TEXT, enclosureURL TEXT, extraData TEXT)"
+                .to_string(),
+            format!(
+                "INSERT INTO podcastEpisodes VALUES \
+                 ('ep-guid', 'pod-abs', 'Matched By Guid', NULL, 'Mon, 01 Dec 2025 10:00:00 +0000', \
+                  '2025-12-01 10:00:00.000 +00:00', '{base}/abs-1.mp3', '{{\"guid\":\"feed-guid-1\"}}'), \
+                 ('ep-url', 'pod-abs', 'Matched By Url', NULL, 'Tue, 02 Dec 2025 10:00:00 +0000', \
+                  '2025-12-02 10:00:00.000 +00:00', '{base}/abs-2.mp3', '{{\"guid\":\"old-guid-2\"}}'), \
+                 ('ep-title', 'pod-abs', 'Matched By Title', NULL, 'Wed, 03 Dec 2025 10:05:00 +0000', \
+                  '2025-12-03 10:05:00.000 +00:00', '{base}/old-host.mp3', '{{\"guid\":\"old-guid-3\"}}'), \
+                 ('ep-gone', 'pod-abs', 'Gone From Feed', 'Show notes for gone', 'Sat, 01 Nov 2025 08:00:00 +0000', \
+                  '2025-11-01 08:00:00.000 +00:00', '{gone_audio}', '{{\"guid\":\"gone-guid\"}}')"
+            ),
+            "CREATE TABLE mediaProgresses (id TEXT, mediaItemId TEXT, mediaItemType TEXT, \
+             currentTime REAL, duration REAL, isFinished INTEGER, userId TEXT)"
+                .to_string(),
+            "INSERT INTO mediaProgresses VALUES \
+             ('p1', 'ep-guid', 'podcastEpisode', 300.0, 300.0, 1, 'abs-root'), \
+             ('p2', 'ep-url', 'podcastEpisode', 42.5, 600.0, 0, 'abs-root'), \
+             ('p3', 'ep-gone', 'podcastEpisode', 570.0, 600.0, 0, 'abs-root')"
+                .to_string(),
+        ],
+    );
+
+    // Nothing is imported until the Podcast Library is chosen.
+    let refused = run_abs_import(&server, &abs_db, "abs-listener");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("isn't chosen"));
+
+    choose_podcast_library(&admin, folder_id);
+
+    let first = run_abs_import(&server, &abs_db, "abs-listener");
+    let stdout = String::from_utf8_lossy(&first.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&first.stderr).to_string();
+    assert!(
+        first.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // The broken feed is reported and the show after it still imports.
+    assert!(stdout.contains("AAA Broken Show: failed:"), "{stdout}");
+    assert!(stdout.contains("ABS Show: subscribed"), "{stdout}");
+    assert!(stdout.contains("1 subscribed, 0 already subscribed, 1 failed."));
+    assert!(stdout.contains(
+        "episodes: 1 matched by guid, 1 by audio URL, 1 by title and date, 1 created from Audiobookshelf, 0 without an audio URL"
+    ));
+    assert!(stdout.contains("progress: 2 played, 1 resume positions"));
+    // Private feed tokens never reach the output.
+    assert!(!stdout.contains("secret-token") && !stderr.contains("secret-token"));
+
+    let feed_id = sql_scalar(
+        &server,
+        &format!("SELECT id FROM podcast_feeds WHERE url = '{abs_feed}'"),
+    )
+    .unwrap();
+    // Archive with a zero backlog, and the subscription is the only one.
+    assert_eq!(
+        sql_text(
+            &server,
+            &format!("SELECT retention FROM podcast_subscriptions WHERE user_id = {user_id}")
+        )
+        .as_deref(),
+        Some("archive")
+    );
+    assert_eq!(
+        sql_scalar(
+            &server,
+            &format!("SELECT backlog_count FROM podcast_subscriptions WHERE user_id = {user_id}")
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        sql_scalar(
+            &server,
+            &format!("SELECT COUNT(*) FROM podcast_subscriptions WHERE user_id = {user_id}")
+        ),
+        Some(1)
+    );
+
+    // Three feed episodes plus the one the feed dropped, which is created from its metadata.
+    assert_eq!(
+        sql_scalar(
+            &server,
+            &format!("SELECT COUNT(*) FROM podcast_episodes WHERE feed_id = {feed_id}")
+        ),
+        Some(4)
+    );
+    assert_eq!(
+        sql_text(
+            &server,
+            "SELECT audio_url || ' | ' || show_notes || ' | ' || published_at FROM podcast_episodes WHERE guid = 'gone-guid'"
+        )
+        .map(|text| text.starts_with(&format!("{gone_audio} | Show notes for gone | 2025-11-01"))),
+        Some(true)
+    );
+
+    // Every imported episode is fetched and Wanted; progress lands on its episode.
+    assert_eq!(
+        sql_scalar(
+            &server,
+            &format!("SELECT COUNT(*) FROM podcast_episode_wanted WHERE user_id = {user_id}")
+        ),
+        Some(4)
+    );
+    for guid in ["feed-guid-1", "feed-guid-2", "feed-guid-3", "gone-guid"] {
+        assert_eq!(
+            abs_state(&server, user_id, guid, "fetched"),
+            Some(1),
+            "{guid}"
+        );
+        assert_eq!(
+            abs_state(&server, user_id, guid, "discarded"),
+            Some(0),
+            "{guid}"
+        );
+    }
+    assert_eq!(
+        abs_state(&server, user_id, "feed-guid-1", "played"),
+        Some(1)
+    );
+    assert_eq!(
+        abs_state(&server, user_id, "feed-guid-2", "played"),
+        Some(0)
+    );
+    assert_eq!(
+        abs_state(&server, user_id, "feed-guid-3", "played"),
+        Some(0)
+    );
+    // The episode played near its end has no resume position; the finished one has none either.
+    assert_eq!(abs_state(&server, user_id, "gone-guid", "played"), Some(1));
+    assert_eq!(
+        sql_text(
+            &server,
+            &format!(
+                "SELECT group_concat(ifnull(s.position_ms, '-')) FROM podcast_episode_user_states s \
+                 JOIN podcast_episodes e ON e.id = s.episode_id \
+                 WHERE s.user_id = {user_id} AND e.guid IN ('feed-guid-1', 'gone-guid')"
+            )
+        )
+        .as_deref(),
+        Some("-,-")
+    );
+    assert_eq!(
+        abs_state(&server, user_id, "feed-guid-2", "position_ms"),
+        Some(42_500)
+    );
+
+    // Ferrotune's own state wins: discard an episode, and a rerun must leave it discarded.
+    sql_execute(
+        &server,
+        &format!(
+            "UPDATE podcast_episode_user_states SET discarded = 1 \
+             WHERE user_id = {user_id} AND episode_id = (SELECT id FROM podcast_episodes WHERE guid = 'feed-guid-1')"
+        ),
+    );
+    // A second run prints the same story and changes no row, timestamps included.
+    let snapshot = |server: &TestServer| {
+        [
+            "SELECT group_concat(subscribed_at || paused) FROM podcast_subscriptions",
+            "SELECT group_concat(id || guid || audio_url) FROM podcast_episodes",
+            "SELECT group_concat(updated_at || played || fetched || discarded || ifnull(position_ms, '-')) FROM podcast_episode_user_states",
+        ]
+        .map(|sql| sql_text(server, sql))
+    };
+    let before = snapshot(&server);
+    let second = run_abs_import(&server, &abs_db, "abs-listener");
+    let stdout = String::from_utf8_lossy(&second.stdout).to_string();
+    assert!(second.status.success());
+    assert!(stdout.contains("ABS Show: already subscribed"), "{stdout}");
+    assert!(stdout.contains("0 subscribed, 1 already subscribed, 1 failed."));
+    assert_eq!(snapshot(&server), before);
+    assert_eq!(
+        abs_state(&server, user_id, "feed-guid-1", "discarded"),
+        Some(1)
+    );
+
+    // Nothing was written, so the summary reports no new episodes or progress.
+    assert!(stdout.contains(
+        "  episodes: 0 matched by guid, 0 by audio URL, 0 by title and date, 0 created from Audiobookshelf, 0 without an audio URL"
+    ), "{stdout}");
+    assert!(
+        stdout.contains("  progress: 0 played, 0 resume positions"),
+        "{stdout}"
+    );
+
+    let _ = std::fs::remove_file(&abs_db);
+}
