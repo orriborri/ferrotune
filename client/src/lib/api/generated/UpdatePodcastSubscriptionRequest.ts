@@ -5,4 +5,8 @@ export type UpdatePodcastSubscriptionRequest = { retention: PodcastRetention | n
 /**
  * Replaces the labels.
  */
-labels: Array<string> | null, };
+labels: Array<string> | null, 
+/**
+ * The newest N older episodes to keep; `null` means All. Absent leaves it.
+ */
+backlogCount?: number | null, };

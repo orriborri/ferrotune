@@ -168,6 +168,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(podcasts::search_directory),
         )
         .route("/podcasts/directory/people", get(podcasts::search_people))
+        .route("/podcasts/opml/import", post(podcasts::import_opml))
+        .route("/podcasts/opml/export", get(podcasts::export_opml))
         // Playlist folder endpoints
         .route("/playlist-folders", get(playlists::get_playlist_folders))
         .route("/playlist-folders", post(playlists::create_playlist_folder))

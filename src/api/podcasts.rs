@@ -10,11 +10,12 @@ use crate::db::repo::podcasts::{
 };
 use crate::db::repo::users as users_repo;
 use crate::db::Database;
-use crate::error::{Error, FerrotuneApiResult};
+use crate::error::{Error, FerrotuneApiError, FerrotuneApiResult};
+use axum::body::Body;
 use axum::extract::Query;
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -135,6 +136,18 @@ pub struct UpdatePodcastSubscriptionRequest {
     pub paused: Option<bool>,
     /// Replaces the labels.
     pub labels: Option<Vec<String>>,
+    /// The newest N older episodes to keep; `null` means All. Absent leaves it.
+    #[serde(default, deserialize_with = "some_option")]
+    #[ts(type = "number | null", optional)]
+    pub backlog_count: Option<Option<i64>>,
+}
+
+/// Reads a field that may be `null`: an absent field stays `None` (serde's
+/// default), and `null` reads as `Some(None)`.
+fn some_option<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<i64>>, D::Error> {
+    Option::<i64>::deserialize(deserializer).map(Some)
 }
 
 /// Guards subscribing and changing subscriptions: 409 while no Podcast Library
@@ -217,29 +230,27 @@ pub async fn list_subscriptions(
     Ok(Json(PodcastSubscriptionsResponse { subscriptions }))
 }
 
-/// POST /api/podcasts/subscriptions - `url` is a Show Link (RSS, Apple Podcasts
-/// or Yle Areena). The feed is fetched once to validate it, and its episodes
-/// are stored from that fetch.
-pub async fn create_subscription(
-    user: AuthenticatedUser,
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<CreatePodcastSubscriptionRequest>,
-) -> FerrotuneApiResult<impl IntoResponse> {
-    require_podcast_library(&state, &user).await?;
+/// Subscribes `user_id` to a Show Link. Shared by the subscribe endpoint and
+/// OPML import. The feed is fetched once to validate it, and its episodes are
+/// stored from that fetch. A second Subscription to the same Feed is a Conflict.
+async fn subscribe(
+    state: &AppState,
+    user_id: i64,
+    show_link: &str,
+    retention: PodcastRetention,
+    rolling_count: Option<i64>,
+    backlog_count: Option<i64>,
+    labels: Vec<String>,
+) -> FerrotuneApiResult<PodcastSubscription> {
     let database = &state.database;
-    let rolling_count = retention_settings(request.retention, request.rolling_count)?;
-    if request.backlog_count.is_some_and(|count| count < 0) {
-        return Err(Error::InvalidRequest("backlogCount must be 0 or more".to_string()).into());
-    }
-
     let http = crate::podcasts::http_client();
-    let feed_url = crate::podcasts::resolve_show_link(&http, &state.config.podcasts, &request.url)
+    let feed_url = crate::podcasts::resolve_show_link(&http, &state.config.podcasts, show_link)
         .await
         .map_err(Error::InvalidRequest)?;
     let feed = crate::podcasts::add_feed(database, &http, &feed_url)
         .await
         .map_err(Error::InvalidRequest)?;
-    if podcasts::find_subscription(database, user.user_id, feed.id)
+    if podcasts::find_subscription(database, user_id, feed.id)
         .await?
         .is_some()
     {
@@ -248,21 +259,173 @@ pub async fn create_subscription(
     podcasts::record_check(database, feed.id, None).await?;
     let subscription = podcasts::create_subscription(
         database,
-        user.user_id,
+        user_id,
         feed.id,
-        request.retention.as_str(),
+        retention.as_str(),
         rolling_count,
-        request.backlog_count,
-        &clean_labels(request.labels.unwrap_or_default()),
+        backlog_count,
+        &labels,
     )
     .await?;
     // Wanted rows first, so the caller can stream its Song at once; the download follows.
     crate::podcasts::refresh_wanted(database, feed.id).await?;
     crate::podcasts::spawn_reconcile(database.clone(), feed.id);
+    Ok(subscription)
+}
 
+/// POST /api/podcasts/subscriptions - `url` is a Show Link (RSS, Apple Podcasts
+/// or Yle Areena).
+pub async fn create_subscription(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreatePodcastSubscriptionRequest>,
+) -> FerrotuneApiResult<impl IntoResponse> {
+    require_podcast_library(&state, &user).await?;
+    let rolling_count = retention_settings(request.retention, request.rolling_count)?;
+    if request.backlog_count.is_some_and(|count| count < 0) {
+        return Err(Error::InvalidRequest("backlogCount must be 0 or more".to_string()).into());
+    }
+    let subscription = subscribe(
+        &state,
+        user.user_id,
+        &request.url,
+        request.retention,
+        rolling_count,
+        request.backlog_count,
+        clean_labels(request.labels.unwrap_or_default()),
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
-        Json(describe(database, subscription).await?),
+        Json(describe(&state.database, subscription).await?),
+    ))
+}
+
+/// The most OPML file the import reads.
+const MAX_OPML_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub enum OpmlImportStatus {
+    Subscribed,
+    Already,
+    Failed,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct OpmlImportResult {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+    pub status: OpmlImportStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct OpmlImportResponse {
+    pub results: Vec<OpmlImportResult>,
+}
+
+/// Subscribes to one feed of an OPML import (Rolling 5, no backlog, no labels).
+/// Reports `Already` for a Feed the user has, even one the URL redirects to.
+async fn import_feed(state: &AppState, user_id: i64, url: &str) -> OpmlImportResult {
+    let mut result = OpmlImportResult {
+        url: url.to_string(),
+        title: None,
+        status: OpmlImportStatus::Failed,
+        error: None,
+    };
+    let outcome: FerrotuneApiResult<OpmlImportStatus> = async {
+        if let Some(feed) = podcasts::find_feed_by_url(&state.database, url).await? {
+            result.title = feed.title.clone();
+            if podcasts::find_subscription(&state.database, user_id, feed.id)
+                .await?
+                .is_some()
+            {
+                return Ok(OpmlImportStatus::Already);
+            }
+        }
+        let subscription = subscribe(
+            state,
+            user_id,
+            url,
+            PodcastRetention::Rolling,
+            Some(5),
+            Some(0),
+            Vec::new(),
+        )
+        .await?;
+        result.title = podcasts::find_feed_by_id(&state.database, subscription.feed_id)
+            .await?
+            .and_then(|feed| feed.title);
+        Ok(OpmlImportStatus::Subscribed)
+    }
+    .await;
+    match outcome {
+        Ok(status) => result.status = status,
+        // The URL redirected to a Feed the user already has.
+        Err(FerrotuneApiError(Error::Conflict(_))) => result.status = OpmlImportStatus::Already,
+        Err(error) => result.error = Some(error.to_string()),
+    }
+    result
+}
+
+/// POST /api/podcasts/opml/import - The OPML file is the body. Feeds are
+/// subscribed one at a time; one that fails is reported and the rest go on.
+pub async fn import_opml(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    body: Body,
+) -> FerrotuneApiResult<Json<OpmlImportResponse>> {
+    require_podcast_library(&state, &user).await?;
+    let file = axum::body::to_bytes(body, MAX_OPML_BYTES)
+        .await
+        .map_err(|_| {
+            Error::InvalidRequest(format!(
+                "The OPML file is larger than {} MB",
+                MAX_OPML_BYTES / (1024 * 1024)
+            ))
+        })?;
+    let urls = crate::podcasts::parse_opml(&file).map_err(Error::InvalidRequest)?;
+    let mut results = Vec::with_capacity(urls.len());
+    for url in urls {
+        results.push(import_feed(&state, user.user_id, &url).await);
+    }
+    Ok(Json(OpmlImportResponse { results }))
+}
+
+/// GET /api/podcasts/opml/export - The caller's Subscriptions, Paused included,
+/// as an OPML file that `import_opml` reads back.
+pub async fn export_opml(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+) -> FerrotuneApiResult<impl IntoResponse> {
+    let database = &state.database;
+    let mut feeds = Vec::new();
+    for subscription in podcasts::list_subscriptions_for_user(database, user.user_id).await? {
+        let feed = podcasts::find_feed_by_id(database, subscription.feed_id)
+            .await?
+            .ok_or_else(|| Error::Database(format!("feed {} missing", subscription.feed_id)))?;
+        feeds.push(feed);
+    }
+    let file = crate::podcasts::write_opml(&feeds)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/x-opml; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"ferrotune-podcasts.opml\"",
+            ),
+        ],
+        file,
     ))
 }
 
@@ -287,6 +450,13 @@ pub async fn update_subscription(
             .filter(|_| retention == current_retention)),
     )?;
 
+    if request
+        .backlog_count
+        .flatten()
+        .is_some_and(|count| count < 0)
+    {
+        return Err(Error::InvalidRequest("backlogCount must be 0 or more".to_string()).into());
+    }
     let labels = request.labels.map(clean_labels);
     podcasts::update_subscription(
         database,
@@ -295,6 +465,7 @@ pub async fn update_subscription(
         rolling_count,
         request.paused,
         labels.as_deref(),
+        request.backlog_count,
     )
     .await?;
     crate::podcasts::refresh_wanted(database, current.feed_id).await?;

@@ -428,7 +428,8 @@ pub async fn find_subscription_for_user(
 }
 
 /// Sets the retention, and pauses or resumes when `paused` is given. Replaces
-/// the labels when `labels` is given.
+/// the labels when `labels` is given, and the backlog when `backlog_count` is
+/// given (`Some(None)` means All).
 pub async fn update_subscription(
     database: &Database,
     id: i64,
@@ -436,6 +437,7 @@ pub async fn update_subscription(
     rolling_count: Option<i64>,
     paused: Option<bool>,
     labels: Option<&[String]>,
+    backlog_count: Option<Option<i64>>,
 ) -> Result<()> {
     let txn = database.conn().begin().await?;
     let current = entity::podcast_subscriptions::Entity::find_by_id(id)
@@ -454,6 +456,7 @@ pub async fn update_subscription(
         rolling_count: Set(rolling_count),
         paused: paused.map_or(NotSet, Set),
         paused_at,
+        backlog_count: backlog_count.map_or(NotSet, Set),
         ..Default::default()
     }
     .update(&txn)
@@ -1100,6 +1103,7 @@ mod tests {
             Some(5),
             None,
             Some(&["news".into(), "tech".into()]),
+            None,
         )
         .await
         .unwrap();
@@ -1110,6 +1114,7 @@ mod tests {
             Some(5),
             None,
             Some(&["tech".into()]),
+            None,
         )
         .await
         .unwrap();

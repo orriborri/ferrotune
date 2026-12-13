@@ -545,6 +545,7 @@ fn test_postgres_seaorm_entities_round_trip() {
             Some(3),
             Some(true),
             None,
+            None,
         )
         .await
         .unwrap();

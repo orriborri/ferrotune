@@ -295,6 +295,68 @@ fn into_episode(item: Item) -> Option<Episode> {
     })
 }
 
+/// The feed URLs an OPML file lists: every `xmlUrl` at any outline depth, in
+/// file order, each once. Outlines without one (categories) are skipped.
+pub fn parse_opml(xml: &[u8]) -> Result<Vec<String>, String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut urls = Vec::new();
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| format!("Invalid OPML: {e}"))?
+        {
+            Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "outline" => {
+                let attribute = tag
+                    .try_get_attribute("xmlUrl")
+                    .map_err(|e| format!("Invalid OPML: {e}"))?;
+                if let Some(attribute) = attribute {
+                    let url = attribute
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map_err(|e| format!("Invalid OPML: {e}"))?;
+                    if let Some(url) = clean(Some(url.into_owned())) {
+                        urls.push(url);
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(dedupe(urls))
+}
+
+/// An OPML 2.0 file listing `feeds` as subscriptions, the shape `parse_opml` reads.
+pub fn write_opml(feeds: &[PodcastFeed]) -> std::io::Result<Vec<u8>> {
+    use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+    let mut writer = quick_xml::Writer::new_with_indent(Vec::new(), b' ', 2);
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
+    let mut opml = BytesStart::new("opml");
+    opml.push_attribute(("version", "2.0"));
+    writer.write_event(Event::Start(opml))?;
+    writer.write_event(Event::Start(BytesStart::new("head")))?;
+    writer.write_event(Event::Start(BytesStart::new("title")))?;
+    writer.write_event(Event::Text(BytesText::new("Ferrotune podcasts")))?;
+    writer.write_event(Event::End(BytesEnd::new("title")))?;
+    writer.write_event(Event::End(BytesEnd::new("head")))?;
+    writer.write_event(Event::Start(BytesStart::new("body")))?;
+    for feed in feeds {
+        let title = feed.title.as_deref().unwrap_or(&feed.url);
+        let mut outline = BytesStart::new("outline");
+        outline.push_attribute(("type", "rss"));
+        outline.push_attribute(("text", title));
+        outline.push_attribute(("title", title));
+        outline.push_attribute(("xmlUrl", feed.url.as_str()));
+        if let Some(website) = feed.website.as_deref() {
+            outline.push_attribute(("htmlUrl", website));
+        }
+        writer.write_event(Event::Empty(outline))?;
+    }
+    writer.write_event(Event::End(BytesEnd::new("body")))?;
+    writer.write_event(Event::End(BytesEnd::new("opml")))?;
+    Ok(writer.into_inner())
+}
+
 /// Removes repeats, keeping the first occurrence of each.
 pub fn dedupe(items: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -1241,11 +1303,7 @@ fn retained_episode_ids(
     newest_first: &[&PodcastEpisode],
     subscription: &PodcastSubscription,
 ) -> HashSet<i64> {
-    if subscription.retention == "rolling" {
-        let count = subscription.rolling_count.unwrap_or(0).max(0) as usize;
-        return newest_first.iter().take(count).map(|e| e.id).collect();
-    }
-    // Archive: everything published since subscribing, plus the newest Backlog of the rest.
+    // Eligible: everything published since subscribing, plus the newest Backlog of the rest.
     let (after, before): (Vec<&PodcastEpisode>, Vec<&PodcastEpisode>) = newest_first
         .iter()
         .copied()
@@ -1253,11 +1311,15 @@ fn retained_episode_ids(
     let backlog = subscription
         .backlog_count
         .map_or(before.len(), |n| n.max(0) as usize);
-    after
+    let eligible = after
         .into_iter()
         .chain(before.into_iter().take(backlog))
-        .map(|e| e.id)
-        .collect()
+        .map(|e| e.id);
+    if subscription.retention == "rolling" {
+        let count = subscription.rolling_count.unwrap_or(0).max(0) as usize;
+        return eligible.take(count).collect();
+    }
+    eligible.collect()
 }
 
 /// The Episodes some subscriber Wants kept (GLOSSARY.md "Wanted").
@@ -1320,6 +1382,75 @@ pub fn wanted_by_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opml_urls_come_from_outlines_at_any_depth_once_each() {
+        let flat = br#"<?xml version="1.0"?><opml version="2.0"><body>
+            <outline type="rss" text="A" xmlUrl="https://a.example/feed.xml"/>
+            <outline type="rss" text="B" xmlUrl="https://b.example/feed.xml"></outline>
+            <outline type="rss" text="A again" xmlUrl="https://a.example/feed.xml"/>
+        </body></opml>"#;
+        assert_eq!(
+            parse_opml(flat).unwrap(),
+            ["https://a.example/feed.xml", "https://b.example/feed.xml"]
+        );
+
+        let nested = br#"<opml version="2.0"><body>
+            <outline text="News">
+                <outline text="Deep"><outline type="rss" xmlUrl="https://c.example/feed.xml"/></outline>
+            </outline>
+            <outline text="Just a category"/>
+        </body></opml>"#;
+        assert_eq!(parse_opml(nested).unwrap(), ["https://c.example/feed.xml"]);
+    }
+
+    #[test]
+    fn opml_urls_are_unescaped_and_malformed_files_are_refused() {
+        let escaped = br#"<opml><body><outline xmlUrl="https://d.example/feed.xml?a=1&amp;b=2"/></body></opml>"#;
+        assert_eq!(
+            parse_opml(escaped).unwrap(),
+            ["https://d.example/feed.xml?a=1&b=2"]
+        );
+        assert!(parse_opml(b"<opml><body></opml>").is_err());
+    }
+
+    #[test]
+    fn opml_export_escapes_titles_and_reads_back_its_urls() {
+        let feed = |title: &str, url: &str| PodcastFeed {
+            id: 1,
+            url: url.to_string(),
+            title: Some(title.to_string()),
+            author: None,
+            description: None,
+            categories: None,
+            artwork_url: None,
+            website: Some("https://site.example/?a=1&b=2".to_string()),
+            language: None,
+            last_checked_at: None,
+            last_error: None,
+        };
+        let feeds = [
+            feed(
+                "Tom & Jerry \"<live>\"",
+                "https://e.example/feed.xml?x=1&y=2",
+            ),
+            feed("Plain", "https://f.example/feed.xml"),
+        ];
+        let xml = write_opml(&feeds).unwrap();
+        let text = String::from_utf8(xml.clone()).unwrap();
+        assert!(text.contains(r#"<opml version="2.0">"#), "{text}");
+        assert!(
+            text.contains("Tom &amp; Jerry &quot;&lt;live&gt;&quot;"),
+            "{text}"
+        );
+        assert_eq!(
+            parse_opml(&xml).unwrap(),
+            [
+                "https://e.example/feed.xml?x=1&y=2",
+                "https://f.example/feed.xml"
+            ]
+        );
+    }
 
     #[test]
     fn show_links_resolve_by_their_shape() {
@@ -1728,6 +1859,47 @@ mod sync_tests {
     #[test]
     fn rolling_keeps_the_newest_n() {
         assert_eq!(wanted(&five(), &[rolling(1, 2)], &[]), [4, 5]);
+    }
+
+    #[test]
+    fn rolling_with_no_backlog_wants_nothing_older_than_subscribing() {
+        // Subscribed on day 3: days 1 and 2 are older and not in the backlog.
+        let subs = [subscription(1, "rolling", Some(5), Some(0), 3)];
+        assert_eq!(wanted(&five(), &subs, &[]), [3, 4, 5]);
+    }
+
+    #[test]
+    fn rolling_backlog_is_pushed_out_by_new_episodes() {
+        // Subscribed on day 9 with days 1..=8 published: the backlog of 2 is days 7 and 8.
+        let mut episodes: Vec<PodcastEpisode> = (1..=8)
+            .map(|day| episode(day as i64, Some(day), 20, false))
+            .collect();
+        let subs = [subscription(1, "rolling", Some(5), Some(2), 9)];
+        assert_eq!(wanted(&episodes, &subs, &[]), [7, 8]);
+
+        // Three new episodes keep both backlog episodes within the newest five.
+        for day in 9..=11 {
+            episodes.push(episode(day as i64, Some(day), 20, false));
+        }
+        assert_eq!(wanted(&episodes, &subs, &[]), [7, 8, 9, 10, 11]);
+
+        // Four new: only one backlog episode is among the newest five.
+        episodes.push(episode(12, Some(12), 20, false));
+        assert_eq!(wanted(&episodes, &subs, &[]), [8, 9, 10, 11, 12]);
+
+        // Five new: the backlog is gone.
+        episodes.push(episode(13, Some(13), 20, false));
+        episodes.push(episode(14, Some(14), 20, false));
+        assert_eq!(wanted(&episodes, &subs, &[]), [10, 11, 12, 13, 14]);
+    }
+
+    #[test]
+    fn rolling_without_a_backlog_limit_keeps_the_newest_n_of_everything() {
+        let mut episodes = five();
+        episodes.push(episode(6, Some(6), 20, false));
+        // Subscribed on day 3, backlog All: days 1..=6 are eligible, the newest two are kept.
+        let subs = [subscription(1, "rolling", Some(2), None, 3)];
+        assert_eq!(wanted(&episodes, &subs, &[]), [5, 6]);
     }
 
     #[test]

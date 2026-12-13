@@ -61,11 +61,11 @@ Retention that keeps every Episode published since that user subscribed, plus th
 _Avoid_: Keep all
 
 **Rolling**:
-Retention that keeps only the newest N Episodes and deletes older ones, except an Episode some subscriber has Started, which waits until they Play or Discard it.
+Retention that keeps the newest N of the Episodes Archive would keep (published since subscribing, plus the Backlog) and deletes older ones, except an Episode some subscriber has Started, which waits until they Play or Discard it.
 _Avoid_: Latest, auto-delete
 
 **Backlog**:
-The Episodes downloaded when a Subscription is created: the newest N, or All, counted for that user whatever others already have. Older Episodes can still be downloaded one by one.
+The Episodes published before subscribing that a Subscription keeps: the newest N, or All, counted for that user whatever others already have. Set when subscribing, and the user can change it later to pull older Episodes in. Older Episodes can still be downloaded one by one.
 
 ### Listening
 

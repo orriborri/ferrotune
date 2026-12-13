@@ -2574,3 +2574,271 @@ fn a_yle_link_to_something_that_is_not_a_series_is_a_bad_request() {
     assert_eq!(response.status(), 400);
     assert!(response.text().unwrap().contains("isn't a podcast series"));
 }
+
+/// Posts an OPML file as the raw body of an import.
+fn import_opml(api: &Api, xml: &str) -> reqwest::blocking::Response {
+    api.request(reqwest::Method::POST, "podcasts/opml/import")
+        .header("Content-Type", "text/x-opml")
+        .body(xml.to_string())
+        .send()
+        .unwrap()
+}
+
+#[test]
+fn opml_import_reports_each_feed_and_subscribes_with_rolling_five_and_no_backlog() {
+    let feeds = spawn_feed_server();
+    feeds.publish(
+        "/a.xml",
+        show_xml(&feeds.base, "Show A", &[("A1", 1, "/episode-1.mp3")], None),
+    );
+    feeds.publish(
+        "/b.xml",
+        show_xml(&feeds.base, "Show B", &[("B1", 1, "/episode-2.mp3")], None),
+    );
+    feeds.publish(
+        "/already.xml",
+        show_xml(
+            &feeds.base,
+            "Show Old",
+            &[("O1", 1, "/episode-1.mp3")],
+            None,
+        ),
+    );
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "opml-import");
+    let existing = admin
+        .post(
+            "podcasts/subscriptions",
+            json!({ "url": feeds.url("/already.xml"), "retention": "archive", "backlogCount": 0 }),
+        )
+        .json::<Value>()
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let opml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>Audiobookshelf</title></head><body>
+  <outline type="rss" text="Show A" xmlUrl="{a}"/>
+  <outline text="Category"><outline type="rss" text="Show B" xmlUrl="{b}"/></outline>
+  <outline type="rss" text="Missing" xmlUrl="{missing}"/>
+  <outline type="rss" text="Already" xmlUrl="{already}"/>
+  <outline type="rss" text="Show A again" xmlUrl="{a}"/>
+</body></opml>"#,
+        a = feeds.url("/a.xml"),
+        b = feeds.url("/b.xml"),
+        missing = feeds.url("/missing.xml"),
+        already = feeds.url("/already.xml"),
+    );
+    let response = import_opml(&admin, &opml);
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().unwrap();
+    let results = body["results"].as_array().unwrap();
+    // The repeated URL is reported once.
+    assert_eq!(results.len(), 4, "{body}");
+    assert_eq!(results[0]["url"], feeds.url("/a.xml"));
+    assert_eq!(results[0]["status"], "subscribed");
+    assert_eq!(results[0]["title"], "Show A");
+    assert_eq!(results[1]["status"], "subscribed");
+    assert_eq!(results[1]["title"], "Show B");
+    assert_eq!(results[2]["status"], "failed");
+    assert!(results[2]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(results[2].get("title").is_none(), "{body}");
+    assert_eq!(results[3]["status"], "already");
+
+    let listed: Value = admin.get("podcasts/subscriptions").json().unwrap();
+    let subscriptions = listed["subscriptions"].as_array().unwrap();
+    assert_eq!(subscriptions.len(), 3, "{listed}");
+    let imported = subscriptions
+        .iter()
+        .find(|s| s["url"] == feeds.url("/b.xml"))
+        .expect("Show B is subscribed");
+    assert_eq!(imported["retention"], "rolling");
+    assert_eq!(imported["rollingCount"], 5);
+    assert_eq!(imported["backlogCount"], 0);
+    assert_eq!(imported["labels"], json!([]));
+    // The existing subscription keeps its own settings.
+    let kept = subscriptions
+        .iter()
+        .find(|s| s["id"] == existing)
+        .expect("existing subscription kept");
+    assert_eq!(kept["retention"], "archive");
+    // Backlog 0: the import downloads nothing. A check reconciles before it answers.
+    let imported_ids: Vec<i64> = subscriptions
+        .iter()
+        .filter(|s| s["url"] != feeds.url("/already.xml"))
+        .map(|s| s["id"].as_i64().unwrap())
+        .collect();
+    for id in imported_ids {
+        check_now(&admin, id);
+    }
+    assert_eq!(audio_file_count(&library), 0);
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn opml_export_lists_the_callers_subscriptions_and_reads_back_on_import() {
+    let feeds = spawn_feed_server();
+    feeds.publish(
+        "/tj.xml",
+        show_xml(
+            &feeds.base,
+            "Tom &amp; Jerry",
+            &[("T1", 1, "/episode-1.mp3")],
+            None,
+        ),
+    );
+    feeds.publish(
+        "/paused.xml",
+        show_xml(
+            &feeds.base,
+            "Paused Show",
+            &[("P1", 1, "/episode-2.mp3")],
+            None,
+        ),
+    );
+    feeds.publish(
+        "/theirs.xml",
+        show_xml(
+            &feeds.base,
+            "Their Show",
+            &[("X1", 1, "/episode-1.mp3")],
+            None,
+        ),
+    );
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "opml-export");
+    admin.create_user("other-listener");
+    let other = admin.as_user("other-listener");
+    let paused = admin
+        .post(
+            "podcasts/subscriptions",
+            json!({ "url": feeds.url("/paused.xml"), "retention": "archive" }),
+        )
+        .json::<Value>()
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    admin.patch(
+        &format!("podcasts/subscriptions/{paused}"),
+        json!({ "paused": true }),
+    );
+    subscribe_and_check(&admin, &feeds.url("/tj.xml"), "archive", None);
+    other.post(
+        "podcasts/subscriptions",
+        json!({ "url": feeds.url("/theirs.xml"), "retention": "archive" }),
+    );
+
+    let response = admin.get("podcasts/opml/export");
+    assert_eq!(response.status(), 200);
+    let content_type = response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(content_type.starts_with("text/x-opml"), "{content_type}");
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename=\"ferrotune-podcasts.opml\""
+    );
+    let exported = response.text().unwrap();
+    assert!(
+        exported.contains(&format!("xmlUrl=\"{}\"", feeds.url("/tj.xml"))),
+        "{exported}"
+    );
+    assert!(
+        exported.contains(&format!("xmlUrl=\"{}\"", feeds.url("/paused.xml"))),
+        "{exported}"
+    );
+    assert!(exported.contains("title=\"Tom &amp; Jerry\""), "{exported}");
+    assert!(!exported.contains("theirs.xml"), "{exported}");
+
+    // Exported by one user, imported by another: every feed is subscribed for them.
+    let round_trip = import_opml(&other, &exported);
+    assert_eq!(round_trip.status(), 200);
+    let body: Value = round_trip.json().unwrap();
+    let statuses: Vec<&str> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["subscribed", "subscribed"], "{body}");
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn a_backlog_pulls_older_episodes_in_and_null_means_all() {
+    let feeds = spawn_feed_server();
+    feeds.publish(
+        "/old.xml",
+        show_xml(
+            &feeds.base,
+            "Old Show",
+            &[
+                ("Old One", 1, "/episode-1.mp3"),
+                ("Old Two", 2, "/episode-2.mp3"),
+            ],
+            None,
+        ),
+    );
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "backlog-patch");
+    let created: Value = import_opml(
+        &admin,
+        &format!(
+            r#"<opml version="2.0"><body><outline xmlUrl="{}"/></body></opml>"#,
+            feeds.url("/old.xml")
+        ),
+    )
+    .json()
+    .unwrap();
+    assert_eq!(created["results"][0]["status"], "subscribed", "{created}");
+    let subscription = admin.get("podcasts/subscriptions").json::<Value>().unwrap()
+        ["subscriptions"][0]["id"]
+        .as_i64()
+        .unwrap();
+    check_now(&admin, subscription);
+    assert_eq!(audio_file_count(&library), 0);
+
+    // A backlog of one pulls in the newest older episode, and only that one.
+    let patched = admin.patch(
+        &format!("podcasts/subscriptions/{subscription}"),
+        json!({ "backlogCount": 1 }),
+    );
+    assert_eq!(patched.status(), 200);
+    assert_eq!(patched.json::<Value>().unwrap()["backlogCount"], 1);
+    check_now(&admin, subscription);
+    assert_eq!(audio_file_count(&library), 1);
+    assert!(library.join("Old Show/2025-12-02 Old Two.mp3").exists());
+
+    // Pausing leaves the backlog as it is.
+    let paused = admin.patch(
+        &format!("podcasts/subscriptions/{subscription}"),
+        json!({ "paused": true }),
+    );
+    assert_eq!(paused.json::<Value>().unwrap()["backlogCount"], 1);
+
+    // Null is All: the rest follow. Absent leaves the backlog alone.
+    let all = admin.patch(
+        &format!("podcasts/subscriptions/{subscription}"),
+        json!({ "backlogCount": null }),
+    );
+    assert!(all.json::<Value>().unwrap()["backlogCount"].is_null());
+    let untouched = admin.patch(
+        &format!("podcasts/subscriptions/{subscription}"),
+        json!({ "paused": false }),
+    );
+    assert!(untouched.json::<Value>().unwrap()["backlogCount"].is_null());
+    check_now(&admin, subscription);
+    assert_eq!(audio_file_count(&library), 2);
+
+    let negative = admin.patch(
+        &format!("podcasts/subscriptions/{subscription}"),
+        json!({ "backlogCount": -1 }),
+    );
+    assert_eq!(negative.status(), 400);
+    let _ = std::fs::remove_dir_all(&library);
+}

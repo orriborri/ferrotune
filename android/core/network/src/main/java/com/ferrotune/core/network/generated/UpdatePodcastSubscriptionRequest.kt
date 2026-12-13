@@ -4,7 +4,9 @@
 
 package com.ferrotune.core.network.generated
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 
 @Serializable
 data class UpdatePodcastSubscriptionRequest(
@@ -12,4 +14,6 @@ data class UpdatePodcastSubscriptionRequest(
     val rollingCount: Long? = null,
     val paused: Boolean? = null,
     val labels: List<String>? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val backlogCount: JsonElement? = null,
 )
