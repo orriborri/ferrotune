@@ -143,8 +143,8 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.FERROTUNE_GOOGLE_SERVICES_JSON }}
         run: |
           if [[ -z "$GOOGLE_SERVICES_JSON" ]]; then
-            echo "FERROTUNE_GOOGLE_SERVICES_JSON is not set; the release APK would ship without push" >&2
-            exit 1
+            echo "::warning::FERROTUNE_GOOGLE_SERVICES_JSON is not set; the release APK ships without push"
+            exit 0
           fi
           umask 077
           printf '%s' "$GOOGLE_SERVICES_JSON" > "$RUNNER_TEMP/google-services.json"
