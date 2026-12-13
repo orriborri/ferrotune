@@ -10,7 +10,7 @@ use super::{
 
 use crate::api::AppState;
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{IntoResponse, Json},
     routing::{delete, get, patch, post, put},
@@ -162,6 +162,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/podcasts/songs/{song_id}/episode",
             get(podcasts::get_song_episode),
         )
+        .route("/podcasts/search", get(podcasts::search_episodes))
+        .route(
+            "/podcasts/directory/search",
+            get(podcasts::search_directory),
+        )
+        .route("/podcasts/directory/people", get(podcasts::search_people))
         // Playlist folder endpoints
         .route("/playlist-folders", get(playlists::get_playlist_folders))
         .route("/playlist-folders", post(playlists::create_playlist_folder))
@@ -542,12 +548,15 @@ async fn health() -> impl IntoResponse {
 pub struct ServerFeatures {
     /// Whether bliss audio analysis (song similarity) is available.
     pub bliss: bool,
+    /// Whether the podcast person search is available (Podcast Index is configured).
+    pub podcast_person_search: bool,
 }
 
 /// Returns which optional features are compiled into this server build.
-async fn features() -> impl IntoResponse {
+async fn features(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(ServerFeatures {
         bliss: cfg!(feature = "bliss"),
+        podcast_person_search: state.config.podcasts.podcast_index.is_some(),
     })
 }
 

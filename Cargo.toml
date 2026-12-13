@@ -108,6 +108,9 @@ chrono = { version = "=0.4.46", features = ["serde"] }
 # URL encoding
 serde_urlencoded = "=0.7.1"
 
+# Podcast Index request signing (already in the lock file, via other crates)
+sha1 = "=0.11.0"
+
 # UUID
 uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 urlencoding = "=2.1.3"

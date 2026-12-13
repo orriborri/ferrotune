@@ -27,6 +27,14 @@ pub const TRANSCODE_CACHE_PATH_ENV: &str = "FERROTUNE_TRANSCODE_CACHE_PATH";
 /// Environment variable for the maximum transcode cache size in MiB.
 pub const TRANSCODE_CACHE_MAX_MB_ENV: &str = "FERROTUNE_TRANSCODE_CACHE_MAX_MB";
 
+/// Podcast Index API key and secret. Both must be set to use Podcast Index.
+pub const PODCASTINDEX_KEY_ENV: &str = "FERROTUNE_PODCASTINDEX_KEY";
+pub const PODCASTINDEX_SECRET_ENV: &str = "FERROTUNE_PODCASTINDEX_SECRET";
+/// Host overrides for the podcast lookups. Tests point them at a local server.
+pub const ITUNES_BASE_URL_ENV: &str = "FERROTUNE_ITUNES_BASE_URL";
+pub const PODCASTINDEX_BASE_URL_ENV: &str = "FERROTUNE_PODCASTINDEX_BASE_URL";
+pub const YLE_FEEDS_BASE_URL_ENV: &str = "FERROTUNE_YLE_FEEDS_BASE_URL";
+
 /// Get the data directory from environment or use platform-specific defaults.
 /// Priority: FERROTUNE_DATA_DIR env var > platform-specific defaults
 pub fn get_data_dir() -> PathBuf {
@@ -76,6 +84,7 @@ pub struct Config {
     pub database: DatabaseConfig,
     pub music: MusicConfig,
     pub cache: CacheConfig,
+    pub podcasts: PodcastConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +130,64 @@ pub struct CacheConfig {
     pub max_cover_size: u32,
     pub transcode_path: PathBuf,
     pub max_transcode_size_mb: u64,
+}
+
+/// Where the podcast directories live.
+#[derive(Debug, Clone)]
+pub struct PodcastConfig {
+    /// Podcast Index credentials; `None` means the iTunes Search API is used.
+    pub podcast_index: Option<PodcastIndexCredentials>,
+    pub itunes_base_url: String,
+    pub podcast_index_base_url: String,
+    pub yle_feeds_base_url: String,
+}
+
+#[derive(Clone)]
+pub struct PodcastIndexCredentials {
+    pub key: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for PodcastIndexCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PodcastIndexCredentials")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for PodcastConfig {
+    fn default() -> Self {
+        Self {
+            podcast_index: None,
+            itunes_base_url: "https://itunes.apple.com".to_string(),
+            podcast_index_base_url: "https://api.podcastindex.org".to_string(),
+            yle_feeds_base_url: "https://feeds.yle.fi".to_string(),
+        }
+    }
+}
+
+impl PodcastConfig {
+    fn apply_env_overrides(&mut self) {
+        let env = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        if let (Some(key), Some(secret)) = (env(PODCASTINDEX_KEY_ENV), env(PODCASTINDEX_SECRET_ENV))
+        {
+            self.podcast_index = Some(PodcastIndexCredentials { key, secret });
+        }
+        if let Some(url) = env(ITUNES_BASE_URL_ENV) {
+            self.itunes_base_url = url;
+        }
+        if let Some(url) = env(PODCASTINDEX_BASE_URL_ENV) {
+            self.podcast_index_base_url = url;
+        }
+        if let Some(url) = env(YLE_FEEDS_BASE_URL_ENV) {
+            self.yle_feeds_base_url = url;
+        }
+    }
 }
 
 fn default_host() -> String {
@@ -339,6 +406,7 @@ impl Config {
 
         config.server.apply_env_overrides()?;
         config.cache.apply_env_overrides()?;
+        config.podcasts.apply_env_overrides();
         config.expand_paths();
         config.database.validate()?;
         Ok(config)
@@ -360,6 +428,7 @@ impl Config {
         if let Err(error) = config.cache.apply_env_overrides() {
             tracing::warn!(error = %error, "Ignoring invalid transcode cache environment override");
         }
+        config.podcasts.apply_env_overrides();
         config.expand_paths();
         config
     }
@@ -384,6 +453,7 @@ impl Config {
                 transcode_path: default_transcode_cache_path(),
                 max_transcode_size_mb: default_max_transcode_size_mb(),
             },
+            podcasts: PodcastConfig::default(),
         }
     }
 

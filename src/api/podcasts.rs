@@ -21,7 +21,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use ts_rs::TS;
 
@@ -217,8 +217,9 @@ pub async fn list_subscriptions(
     Ok(Json(PodcastSubscriptionsResponse { subscriptions }))
 }
 
-/// POST /api/podcasts/subscriptions - The feed is fetched once to validate it,
-/// and its episodes are stored from that fetch.
+/// POST /api/podcasts/subscriptions - `url` is a Show Link (RSS, Apple Podcasts
+/// or Yle Areena). The feed is fetched once to validate it, and its episodes
+/// are stored from that fetch.
 pub async fn create_subscription(
     user: AuthenticatedUser,
     State(state): State<Arc<AppState>>,
@@ -226,24 +227,23 @@ pub async fn create_subscription(
 ) -> FerrotuneApiResult<impl IntoResponse> {
     require_podcast_library(&state, &user).await?;
     let database = &state.database;
-    let url = request.url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(Error::InvalidRequest("Feed URL must be http(s)".to_string()).into());
-    }
     let rolling_count = retention_settings(request.retention, request.rolling_count)?;
     if request.backlog_count.is_some_and(|count| count < 0) {
         return Err(Error::InvalidRequest("backlogCount must be 0 or more".to_string()).into());
     }
 
     let http = crate::podcasts::http_client();
-    let feed = crate::podcasts::add_feed(database, &http, url)
+    let feed_url = crate::podcasts::resolve_show_link(&http, &state.config.podcasts, &request.url)
+        .await
+        .map_err(Error::InvalidRequest)?;
+    let feed = crate::podcasts::add_feed(database, &http, &feed_url)
         .await
         .map_err(Error::InvalidRequest)?;
     if podcasts::find_subscription(database, user.user_id, feed.id)
         .await?
         .is_some()
     {
-        return Err(Error::Conflict(format!("Already subscribed to {url}")).into());
+        return Err(Error::Conflict(format!("Already subscribed to {feed_url}")).into());
     }
     podcasts::record_check(database, feed.id, None).await?;
     let subscription = podcasts::create_subscription(
@@ -674,6 +674,88 @@ pub async fn get_song_episode(
         episode_view(database, &subscription, episode.id).await?,
     ))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct PodcastSearchParams {
+    pub q: String,
+}
+
+/// GET /api/podcasts/directory/search?q= - Shows in the Podcast Directory.
+pub async fn search_directory(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<PodcastSearchParams>,
+) -> FerrotuneApiResult<Json<Vec<crate::podcasts::DirectoryShow>>> {
+    require_podcast_library(&state, &user).await?;
+    let term = params.q.trim();
+    if term.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let http = crate::podcasts::http_client();
+    let shows = crate::podcasts::search_directory(&http, &state.config.podcasts, term)
+        .await
+        .map_err(Error::BadGateway)?;
+    Ok(Json(shows))
+}
+
+/// GET /api/podcasts/directory/people?q= - Episodes featuring a person. Needs
+/// Podcast Index, so without its credentials this is a 404 that clients use to
+/// hide the feature.
+pub async fn search_people(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<PodcastSearchParams>,
+) -> FerrotuneApiResult<Json<Vec<crate::podcasts::PersonEpisode>>> {
+    let Some(credentials) = &state.config.podcasts.podcast_index else {
+        return Err(Error::NotFound("Podcast person search isn't configured".to_string()).into());
+    };
+    require_podcast_library(&state, &user).await?;
+    let term = params.q.trim();
+    if term.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let http = crate::podcasts::http_client();
+    let people = crate::podcasts::search_people(&http, &state.config.podcasts, credentials, term)
+        .await
+        .map_err(Error::BadGateway)?;
+    Ok(Json(people))
+}
+
+/// GET /api/podcasts/search?q= - Episodes of the caller's own Subscriptions
+/// whose title or Show Notes contain `q`, newest first, at most 50.
+pub async fn search_episodes(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<PodcastSearchParams>,
+) -> FerrotuneApiResult<Json<Vec<PodcastEpisodeView>>> {
+    let database = &state.database;
+    let term = params.q.trim();
+    if term.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let matches =
+        podcasts::search_episodes_for_user(database, user.user_id, term, SEARCH_LIMIT).await?;
+    // shortcut: builds every episode view of each matched feed to pick out the matches; fine at current sizes, query the matches' state directly if feeds grow large.
+    let matched: HashSet<i64> = matches.iter().map(|episode| episode.id).collect();
+    let mut views: HashMap<i64, PodcastEpisodeView> = HashMap::new();
+    let feed_ids: HashSet<i64> = matches.iter().map(|episode| episode.feed_id).collect();
+    for feed_id in feed_ids {
+        let subscription = find_feed_subscription(database, &user, feed_id).await?;
+        for view in episode_views(database, &subscription).await? {
+            if matched.contains(&view.id) {
+                views.insert(view.id, view);
+            }
+        }
+    }
+    let episodes = matches
+        .iter()
+        .filter_map(|episode| views.remove(&episode.id))
+        .collect();
+    Ok(Json(episodes))
+}
+
+/// Most Episodes one Show Notes search returns.
+const SEARCH_LIMIT: u64 = 50;
 
 #[cfg(test)]
 mod tests {

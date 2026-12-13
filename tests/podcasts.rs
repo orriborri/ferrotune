@@ -20,14 +20,21 @@ struct Routes {
     feeds: HashMap<String, String>,
     /// Status line and target, by path.
     redirects: HashMap<String, (&'static str, String)>,
+    /// JSON bodies, by path and query as the request line has them.
+    json: HashMap<String, String>,
 }
 
-/// A local HTTP server for feeds. Serves published feeds, redirects, `.mp3`
-/// paths (the `simple.mp3` fixture), `/huge` (over the feed size cap) and 404s
-/// for anything else.
+/// A request's path (with query) and its headers.
+type RequestHead = (String, Vec<(String, String)>);
+
+/// A local HTTP server for feeds and the podcast directories. Serves published
+/// feeds, redirects, JSON responses, `.mp3` paths (the `simple.mp3` fixture),
+/// `/huge` (over the feed size cap) and 404s for anything else.
 struct FeedServer {
     base: String,
     routes: Arc<Mutex<Routes>>,
+    /// Each request's path (with query) and headers, in arrival order.
+    requests: Arc<Mutex<Vec<RequestHead>>>,
 }
 
 impl FeedServer {
@@ -45,6 +52,29 @@ impl FeedServer {
 
     fn unpublish(&self, path: &str) {
         self.routes.lock().unwrap().feeds.remove(path);
+    }
+
+    fn respond_json(&self, path: &str, body: Value) {
+        self.routes
+            .lock()
+            .unwrap()
+            .json
+            .insert(path.to_string(), body.to_string());
+    }
+
+    /// The headers of the latest request for `path` (with query), by lowercase name.
+    fn last_headers(&self, path: &str) -> HashMap<String, String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(seen, _)| seen == path)
+            .expect("the request reached the feed server")
+            .1
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect()
     }
 
     fn redirect(&self, from: &str, to: &str) {
@@ -110,9 +140,11 @@ fn spawn_feed_server() -> FeedServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let routes = Arc::new(Mutex::new(Routes::default()));
+    let requests = Arc::new(Mutex::new(Vec::new()));
     let server = FeedServer {
         base: base.clone(),
         routes: routes.clone(),
+        requests: requests.clone(),
     };
     server.publish("/feed.xml", default_show(&base));
     let audio = std::fs::read(common::fixtures_dir().join("music/simple.mp3")).unwrap();
@@ -120,11 +152,24 @@ fn spawn_feed_server() -> FeedServer {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(&stream);
             let mut request_line = String::new();
-            BufReader::new(&stream)
-                .read_line(&mut request_line)
-                .unwrap();
+            reader.read_line(&mut request_line).unwrap();
             let path = request_line.split(' ').nth(1).unwrap_or("").to_string();
+            let mut request_headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim_end().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    request_headers.push((name.trim().to_string(), value.trim().to_string()));
+                }
+            }
+            requests
+                .lock()
+                .unwrap()
+                .push((path.clone(), request_headers));
             let (status, headers, content_type, body): (&str, String, &str, Vec<u8>) = {
                 let routes = routes.lock().unwrap();
                 if let Some((status, to)) = routes.redirects.get(&path) {
@@ -133,6 +178,13 @@ fn spawn_feed_server() -> FeedServer {
                         format!("Location: {to}\r\n"),
                         "text/html",
                         Vec::new(),
+                    )
+                } else if let Some(json) = routes.json.get(&path) {
+                    (
+                        "200 OK",
+                        String::new(),
+                        "application/json",
+                        json.clone().into_bytes(),
                     )
                 } else if let Some(xml) = routes.feeds.get(&path) {
                     (
@@ -2204,4 +2256,321 @@ fn album_artist_and_playlist_views_hide_a_show_from_users_who_do_not_want_it() {
     assert!(!queued.contains(&song_one), "{started}");
     assert!(queued.contains(&song_two), "{started}");
     let _ = std::fs::remove_dir_all(&library);
+}
+
+/// The podcast environment for a test server. Every directory and Yle call goes
+/// to the feed server; Podcast Index credentials are set empty unless given, so a
+/// developer's own keys never reach a test.
+fn directory_env(feeds: &FeedServer, podcast_index: Option<(&str, &str)>) -> TestServerConfig {
+    let (key, secret) = podcast_index.unwrap_or(("", ""));
+    TestServerConfig {
+        env: vec![
+            ("FERROTUNE_ITUNES_BASE_URL".into(), feeds.base.clone()),
+            ("FERROTUNE_PODCASTINDEX_BASE_URL".into(), feeds.base.clone()),
+            ("FERROTUNE_YLE_FEEDS_BASE_URL".into(), feeds.base.clone()),
+            ("FERROTUNE_PODCASTINDEX_KEY".into(), key.into()),
+            ("FERROTUNE_PODCASTINDEX_SECRET".into(), secret.into()),
+        ],
+        ..Default::default()
+    }
+}
+
+/// A user who can subscribe, with a Podcast Library chosen. Returns the user's API.
+fn listener_api<'a>(server: &'a TestServer, username: &str) -> Api<'a> {
+    let admin = admin_api(server);
+    let folder_id = temp_music_folder(&admin, username);
+    choose_podcast_library(&admin, folder_id);
+    admin.create_user(username);
+    user_api(server, username)
+}
+
+/// The API of an existing user, who must have been created after the library was chosen.
+fn user_api<'a>(server: &'a TestServer, username: &str) -> Api<'a> {
+    Api {
+        server,
+        client: reqwest::blocking::Client::new(),
+        username: username.to_string(),
+        password: "secret-pass".to_string(),
+    }
+}
+
+/// A feed of one episode per `(title, notes)`, with the notes as the item description.
+fn notes_show(base: &str, show: &str, episodes: &[(&str, &str)]) -> String {
+    let items: String = episodes
+        .iter()
+        .map(|(title, notes)| {
+            format!(
+                r#"<item><title>{title}</title><description>{notes}</description><pubDate>03 Dec 2025 10:00:00 GMT</pubDate><enclosure url="{base}/{}.mp3" type="audio/mpeg" length="1"/></item>"#,
+                title.to_ascii_lowercase().replace(' ', "-")
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel><title>{show}</title><itunes:author>Test Author</itunes:author>{items}</channel>
+</rss>"#
+    )
+}
+
+fn hex_sha1(text: &str) -> String {
+    use sha1::{Digest, Sha1};
+    Sha1::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn show_links_subscribe_through_apple_and_yle() {
+    let feeds = spawn_feed_server();
+    let feed_url = feeds.url("/feed.xml");
+    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let listener = listener_api(&server, "link-listener");
+
+    // Apple's lookup gives the RSS feed; the `?i=` episode parameter is ignored.
+    feeds.respond_json(
+        "/lookup?id=1234567890&entity=podcast",
+        json!({ "resultCount": 1, "results": [{ "feedUrl": feed_url }] }),
+    );
+    let apple = listener.post(
+        "podcasts/subscriptions",
+        json!({
+            "url": "https://podcasts.apple.com/fi/podcast/test-show/id1234567890?i=1000123",
+            "retention": "archive"
+        }),
+    );
+    assert_eq!(apple.status(), 201);
+    assert_eq!(apple.json::<Value>().unwrap()["url"], feed_url);
+
+    // Yle's series feed is built from the series id.
+    let yle_path = "/areena/v1/series/1-3821595.rss?lang=fi&downloadable=true";
+    feeds.publish(
+        yle_path,
+        show_xml(
+            &feeds.base,
+            "Yle Show",
+            &[("Yle One", 3, "/yle-1.mp3")],
+            None,
+        ),
+    );
+    let yle = listener.post(
+        "podcasts/subscriptions",
+        json!({ "url": "https://areena.yle.fi/podcastit/1-3821595", "retention": "archive" }),
+    );
+    assert_eq!(yle.status(), 201);
+    assert_eq!(yle.json::<Value>().unwrap()["url"], feeds.url(yle_path));
+}
+
+#[test]
+fn an_apple_show_without_a_feed_url_is_a_bad_request() {
+    let feeds = spawn_feed_server();
+    feeds.respond_json(
+        "/lookup?id=555&entity=podcast",
+        json!({ "resultCount": 1, "results": [{ "trackName": "Private show" }] }),
+    );
+    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let listener = listener_api(&server, "private-listener");
+
+    let response = listener.post(
+        "podcasts/subscriptions",
+        json!({ "url": "https://podcasts.apple.com/podcast/id555", "retention": "archive" }),
+    );
+    assert_eq!(response.status(), 400);
+    assert!(response
+        .text()
+        .unwrap()
+        .contains("Apple Podcasts doesn't share this show's feed"));
+}
+
+#[test]
+fn directory_search_uses_itunes_without_podcast_index_and_drops_shows_without_a_feed() {
+    let feeds = spawn_feed_server();
+    feeds.respond_json(
+        "/search?media=podcast&term=news",
+        json!({
+            "resultCount": 2,
+            "results": [
+                {
+                    "collectionName": "News Daily",
+                    "artistName": "Ann",
+                    "artworkUrl600": "https://img.example/news.jpg",
+                    "feedUrl": feeds.url("/feed.xml")
+                },
+                { "collectionName": "No Feed Here" }
+            ]
+        }),
+    );
+    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let listener = listener_api(&server, "directory-listener");
+
+    let found = listener.get("podcasts/directory/search?q=news");
+    assert_eq!(found.status(), 200);
+    let shows = found.json::<Value>().unwrap();
+    assert_eq!(shows.as_array().unwrap().len(), 1);
+    assert_eq!(shows[0]["title"], "News Daily");
+    assert_eq!(shows[0]["author"], "Ann");
+    assert_eq!(shows[0]["feedUrl"], feeds.url("/feed.xml"));
+}
+
+#[test]
+fn directory_search_signs_podcast_index_requests() {
+    let feeds = spawn_feed_server();
+    feeds.respond_json(
+        "/api/1.0/search/byterm?q=news",
+        json!({
+            "status": "true",
+            "feeds": [
+                { "title": "Index News", "url": feeds.url("/feed.xml"), "author": "Bob" },
+                { "title": "No URL" }
+            ]
+        }),
+    );
+    let server = TestServer::with_config(directory_env(&feeds, Some(("pi-key", "pi-secret"))))
+        .expect("server starts");
+    let listener = listener_api(&server, "index-listener");
+
+    let found = listener.get("podcasts/directory/search?q=news");
+    assert_eq!(found.status(), 200);
+    let shows = found.json::<Value>().unwrap();
+    assert_eq!(shows.as_array().unwrap().len(), 1);
+    assert_eq!(shows[0]["title"], "Index News");
+
+    let headers = feeds.last_headers("/api/1.0/search/byterm?q=news");
+    assert_eq!(headers["x-auth-key"], "pi-key");
+    let date = &headers["x-auth-date"];
+    assert_eq!(
+        headers["authorization"],
+        hex_sha1(&format!("pi-keypi-secret{date}"))
+    );
+    assert!(headers["user-agent"].starts_with("ferrotune/"));
+}
+
+#[test]
+fn people_search_is_a_404_without_podcast_index_credentials() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let listener = listener_api(&server, "people-listener");
+
+    assert_eq!(
+        listener.get("podcasts/directory/people?q=jane").status(),
+        404
+    );
+}
+
+#[test]
+fn people_search_returns_episodes_signed_for_podcast_index() {
+    let feeds = spawn_feed_server();
+    feeds.respond_json(
+        "/api/1.0/search/byperson?q=jane",
+        json!({
+            "status": "true",
+            "items": [{
+                "id": 1,
+                "title": "Guest Talk",
+                "feedTitle": "Test Show",
+                "feedUrl": feeds.url("/feed.xml"),
+                "datePublished": 1_700_000_000,
+                "image": "",
+                "feedImage": "https://img.example/feed.jpg"
+            }]
+        }),
+    );
+    let server = TestServer::with_config(directory_env(&feeds, Some(("pi-key", "pi-secret"))))
+        .expect("server starts");
+    let listener = listener_api(&server, "people-listener");
+
+    let found = listener.get("podcasts/directory/people?q=jane");
+    assert_eq!(found.status(), 200);
+    let people = found.json::<Value>().unwrap();
+    assert_eq!(people[0]["episodeTitle"], "Guest Talk");
+    assert_eq!(people[0]["feedUrl"], feeds.url("/feed.xml"));
+    // Podcast Index sends "" for an empty image, so the feed's image is used.
+    assert_eq!(people[0]["artworkUrl"], "https://img.example/feed.jpg");
+
+    let headers = feeds.last_headers("/api/1.0/search/byperson?q=jane");
+    assert_eq!(headers["x-auth-key"], "pi-key");
+    assert_eq!(
+        headers["authorization"],
+        hex_sha1(&format!("pi-keypi-secret{}", headers["x-auth-date"]))
+    );
+}
+
+#[test]
+fn show_notes_search_returns_only_the_callers_own_subscriptions() {
+    let feeds = spawn_feed_server();
+    feeds.publish(
+        "/notes.xml",
+        notes_show(
+            &feeds.base,
+            "Notes Show",
+            &[
+                ("Needle Special", "nothing here"),
+                ("Plain", "guest: Jane NEEDLE"),
+            ],
+        ),
+    );
+    feeds.publish(
+        "/other.xml",
+        notes_show(&feeds.base, "Other Show", &[("Other", "needle too")]),
+    );
+    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let admin = admin_api(&server);
+    let folder_id = temp_music_folder(&admin, "notes");
+    choose_podcast_library(&admin, folder_id);
+    admin.create_user("notes-owner");
+    admin.create_user("notes-other");
+    let owner = user_api(&server, "notes-owner");
+    let other = user_api(&server, "notes-other");
+    let mut owner_subscription = 0;
+    for (api, path) in [(&owner, "/notes.xml"), (&other, "/other.xml")] {
+        let subscribed = api.post(
+            "podcasts/subscriptions",
+            json!({ "url": feeds.url(path), "retention": "archive" }),
+        );
+        assert_eq!(subscribed.status(), 201);
+        if path == "/notes.xml" {
+            owner_subscription = subscribed.json::<Value>().unwrap()["id"].as_i64().unwrap();
+        }
+    }
+
+    let titles = |api: &Api, query: &str| -> Vec<String> {
+        let found = api.get(&format!("podcasts/search?q={query}"));
+        assert_eq!(found.status(), 200);
+        found
+            .json::<Value>()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|episode| episode["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // Case-insensitive over title and Show Notes; only the owner's feed.
+    assert_eq!(titles(&owner, "needle"), ["Plain", "Needle Special"]);
+    assert_eq!(titles(&other, "NEEDLE"), ["Other"]);
+    // A literal `%` is not a wildcard.
+    assert!(titles(&owner, "%25").is_empty());
+
+    // A Discarded episode leaves the owner's results; the other user keeps theirs.
+    let plain = episode_id(&owner, owner_subscription, "Plain");
+    let discarded = owner.post(&format!("podcasts/episodes/{plain}/discard"), json!({}));
+    assert_eq!(discarded.status(), 204);
+    assert_eq!(titles(&owner, "needle"), ["Needle Special"]);
+    assert_eq!(titles(&other, "needle"), ["Other"]);
+}
+
+#[test]
+fn a_yle_link_to_something_that_is_not_a_series_is_a_bad_request() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(directory_env(&feeds, None)).expect("server starts");
+    let listener = listener_api(&server, "yle-listener");
+
+    // Nothing is published at this series feed, so it answers 404.
+    let response = listener.post(
+        "podcasts/subscriptions",
+        json!({ "url": "https://areena.yle.fi/1-999999", "retention": "archive" }),
+    );
+    assert_eq!(response.status(), 400);
+    assert!(response.text().unwrap().contains("isn't a podcast series"));
 }

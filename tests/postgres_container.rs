@@ -74,6 +74,7 @@ fn postgres_test_app_config(database: DatabaseConfig) -> Config {
             transcode_path: PathBuf::from("/tmp/ferrotune-test-cache/transcodes"),
             max_transcode_size_mb: 1024,
         },
+        podcasts: Default::default(),
     }
 }
 
@@ -555,6 +556,18 @@ fn test_postgres_seaorm_entities_round_trip() {
         assert_eq!(updated.retention, "rolling");
         assert_eq!(updated.rolling_count, Some(3));
         assert!(updated.paused);
+
+        // Show Notes search, case-insensitive with a LIKE escape, runs on Postgres.
+        let found = podcasts::search_episodes_for_user(&database, subscriber.id, "RENAMED", 50)
+            .await
+            .unwrap();
+        assert_eq!(found.iter().map(|e| e.id).collect::<Vec<_>>(), [episode.id]);
+        assert!(
+            podcasts::search_episodes_for_user(&database, subscriber.id, "%", 50)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         podcasts::unsubscribe(&database, &updated).await.unwrap();
         let discarded = entity::podcast_episode_user_states::Entity::find()

@@ -11,13 +11,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
+use ts_rs::TS;
 
 use crate::api::common::tag_io::{update_tags, CoverArtAction};
 use crate::api::tags::TagEntry;
+use crate::config::{PodcastConfig, PodcastIndexCredentials};
 use crate::db::repo::podcasts::{
     self, EpisodeUserState, PodcastEpisode, PodcastFeed, PodcastSubscription,
 };
@@ -465,6 +468,318 @@ fn try_lock_feed(feed_id: i64) -> Option<tokio::sync::OwnedMutexGuard<()>> {
 
 fn is_web_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// What a Show Link points at.
+#[derive(Debug, PartialEq)]
+enum ShowLink {
+    /// An RSS URL, used as it is.
+    Rss(String),
+    /// An Apple Podcasts show id, looked up for its feed URL.
+    Apple(String),
+    /// A Yle Areena series id, such as `1-3821595`.
+    Yle(String),
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Recognises the three Show Link shapes. Apple and Yle pages are matched by
+/// host, and their show id by its path segment, so extra segments and query
+/// parameters (such as an episode `?i=`) do not matter.
+fn parse_show_link(input: &str) -> Result<ShowLink, String> {
+    let input = input.trim();
+    let url =
+        reqwest::Url::parse(input).map_err(|_| "Show link must be a web address".to_string())?;
+    // Parsed first, so the scheme is judged after normalising case (`HTTPS://`).
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Show link must be http(s)".to_string());
+    }
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|segments| segments.collect())
+        .unwrap_or_default();
+    match url.host_str() {
+        Some("podcasts.apple.com" | "itunes.apple.com") => segments
+            .iter()
+            .rev()
+            .find_map(|segment| segment.strip_prefix("id").filter(|id| is_digits(id)))
+            .map(|id| ShowLink::Apple(id.to_string()))
+            .ok_or_else(|| "Apple Podcasts link must name a show".to_string()),
+        Some("areena.yle.fi") => segments
+            .iter()
+            .rev()
+            .find(|segment| segment.strip_prefix("1-").is_some_and(is_digits))
+            .map(|segment| ShowLink::Yle(segment.to_string()))
+            .ok_or_else(|| "Yle Areena link must name a podcast series".to_string()),
+        _ => Ok(ShowLink::Rss(input.to_string())),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ItunesResults {
+    #[serde(default)]
+    results: Vec<ItunesShow>,
+}
+
+/// One show from the iTunes Lookup or Search API.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItunesShow {
+    collection_name: Option<String>,
+    track_name: Option<String>,
+    artist_name: Option<String>,
+    feed_url: Option<String>,
+    artwork_url600: Option<String>,
+    artwork_url100: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PodcastIndexFeeds {
+    #[serde(default)]
+    feeds: Vec<PodcastIndexFeed>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PodcastIndexFeed {
+    title: Option<String>,
+    url: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+    image: Option<String>,
+    artwork: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PodcastIndexPeople {
+    #[serde(default)]
+    items: Vec<PodcastIndexPersonItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PodcastIndexPersonItem {
+    title: Option<String>,
+    #[serde(rename = "feedTitle")]
+    feed_title: Option<String>,
+    #[serde(rename = "feedUrl")]
+    feed_url: Option<String>,
+    #[serde(rename = "datePublished")]
+    published: Option<i64>,
+    image: Option<String>,
+    #[serde(rename = "feedImage")]
+    feed_image: Option<String>,
+}
+
+/// A show in the Podcast Directory, to pick a Show Link from.
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct DirectoryShow {
+    pub title: String,
+    pub author: Option<String>,
+    pub artwork_url: Option<String>,
+    pub feed_url: String,
+    pub description: Option<String>,
+}
+
+/// An episode from Podcast Index's person search.
+#[derive(Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../client/src/lib/api/generated/")]
+pub struct PersonEpisode {
+    pub episode_title: String,
+    pub feed_title: String,
+    pub feed_url: String,
+    #[ts(type = "string | null")]
+    pub published: Option<DateTime<Utc>>,
+    pub artwork_url: Option<String>,
+}
+
+/// The feed URL a Show Link stands for. Apple's lookup gives it, and Yle's
+/// series feed is built from the id.
+pub async fn resolve_show_link(
+    http: &reqwest::Client,
+    config: &PodcastConfig,
+    input: &str,
+) -> Result<String, String> {
+    match parse_show_link(input)? {
+        ShowLink::Rss(url) => Ok(url),
+        ShowLink::Apple(id) => {
+            let lookup: ItunesResults = get_json(
+                http,
+                &format!("{}/lookup", config.itunes_base_url),
+                &[("id", id.as_str()), ("entity", "podcast")],
+                &[],
+            )
+            .await?;
+            lookup
+                .results
+                .into_iter()
+                .find_map(|show| clean(show.feed_url))
+                .ok_or_else(|| {
+                    "Apple Podcasts doesn't share this show's feed; paste its RSS link instead"
+                        .to_string()
+                })
+        }
+        // Verified live: feeds.yle.fi/areena/v1/series/1-3821595.rss returns RSS,
+        // while the same id without the `1-` prefix returns 404.
+        ShowLink::Yle(id) => {
+            let feed_url = format!(
+                "{}/areena/v1/series/{id}.rss?lang=fi&downloadable=true",
+                config.yle_feeds_base_url
+            );
+            // Only the status is needed: a series id that is not a series 404s here.
+            let status = http
+                .get(&feed_url)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .map_err(|e| format!("Request to {feed_url} failed: {e}"))?
+                .status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(
+                    "That Yle Areena link isn't a podcast series (episode links aren't supported); open the series page and paste its link"
+                        .to_string(),
+                );
+            }
+            Ok(feed_url)
+        }
+    }
+}
+
+/// The headers Podcast Index expects: the key, the unix time, and the SHA-1
+/// hex of key, secret and time concatenated.
+pub fn podcast_index_headers(
+    key: &str,
+    secret: &str,
+    unix_time: u64,
+) -> [(&'static str, String); 3] {
+    let digest = Sha1::digest(format!("{key}{secret}{unix_time}"));
+    let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    [
+        ("X-Auth-Key", key.to_string()),
+        ("X-Auth-Date", unix_time.to_string()),
+        ("Authorization", hash),
+    ]
+}
+
+async fn get_json<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+    headers: &[(&str, String)],
+) -> Result<T, String> {
+    let mut request = http.get(url).query(query).timeout(Duration::from_secs(15));
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let failed = |e: reqwest::Error| format!("Request to {url} failed: {e}");
+    request
+        .send()
+        .await
+        .map_err(failed)?
+        .error_for_status()
+        .map_err(failed)?
+        .json()
+        .await
+        .map_err(|e| format!("Bad response from {url}: {e}"))
+}
+
+async fn podcast_index_get<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    config: &PodcastConfig,
+    credentials: &PodcastIndexCredentials,
+    path: &str,
+    term: &str,
+) -> Result<T, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let headers = podcast_index_headers(&credentials.key, &credentials.secret, now);
+    get_json(
+        http,
+        &format!("{}/api/1.0/{path}", config.podcast_index_base_url),
+        &[("q", term)],
+        &headers,
+    )
+    .await
+}
+
+/// Shows matching `term`: Podcast Index when configured, else the iTunes Search
+/// API. Results without a feed URL are dropped.
+pub async fn search_directory(
+    http: &reqwest::Client,
+    config: &PodcastConfig,
+    term: &str,
+) -> Result<Vec<DirectoryShow>, String> {
+    let shows = if let Some(credentials) = &config.podcast_index {
+        let found: PodcastIndexFeeds =
+            podcast_index_get(http, config, credentials, "search/byterm", term).await?;
+        found
+            .feeds
+            .into_iter()
+            .filter_map(|feed| {
+                Some(DirectoryShow {
+                    title: clean(feed.title).unwrap_or_default(),
+                    author: clean(feed.author),
+                    artwork_url: clean(feed.artwork).or(clean(feed.image)),
+                    feed_url: clean(feed.url)?,
+                    description: clean(feed.description),
+                })
+            })
+            .collect()
+    } else {
+        let found: ItunesResults = get_json(
+            http,
+            &format!("{}/search", config.itunes_base_url),
+            &[("media", "podcast"), ("term", term)],
+            &[],
+        )
+        .await?;
+        found
+            .results
+            .into_iter()
+            .filter_map(|show| {
+                Some(DirectoryShow {
+                    title: clean(show.collection_name.or(show.track_name)).unwrap_or_default(),
+                    author: clean(show.artist_name),
+                    artwork_url: clean(show.artwork_url600).or(clean(show.artwork_url100)),
+                    feed_url: clean(show.feed_url)?,
+                    description: None,
+                })
+            })
+            .collect()
+    };
+    Ok(shows)
+}
+
+/// Episodes whose guests or hosts match `term`, from Podcast Index.
+pub async fn search_people(
+    http: &reqwest::Client,
+    config: &PodcastConfig,
+    credentials: &PodcastIndexCredentials,
+    term: &str,
+) -> Result<Vec<PersonEpisode>, String> {
+    let found: PodcastIndexPeople =
+        podcast_index_get(http, config, credentials, "search/byperson", term).await?;
+    Ok(found
+        .items
+        .into_iter()
+        .filter_map(|item| {
+            Some(PersonEpisode {
+                episode_title: clean(item.title).unwrap_or_default(),
+                feed_title: clean(item.feed_title).unwrap_or_default(),
+                feed_url: clean(item.feed_url)?,
+                published: item
+                    .published
+                    .and_then(|secs| DateTime::from_timestamp(secs, 0)),
+                // Podcast Index sends "" rather than null, so empty values fall through.
+                artwork_url: clean(item.image).or(clean(item.feed_image)),
+            })
+        })
+        .collect())
 }
 
 /// Adds a Feed for a new subscription: fetches `url` and stores what it
@@ -1005,6 +1320,77 @@ pub fn wanted_by_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_links_resolve_by_their_shape() {
+        use ShowLink::{Apple, Rss, Yle};
+        let cases = [
+            ("HTTPS://podcasts.apple.com/podcast/id8", Apple("8".into())),
+            (
+                "https://itunes.apple.com/us/podcast/some-name/id9",
+                Apple("9".into()),
+            ),
+            (
+                "HTTPS://example.com/feed.xml",
+                Rss("HTTPS://example.com/feed.xml".into()),
+            ),
+            (
+                "https://example.com/feed.xml",
+                Rss("https://example.com/feed.xml".into()),
+            ),
+            (
+                " http://example.com/feed.xml ",
+                Rss("http://example.com/feed.xml".into()),
+            ),
+            (
+                "https://podcasts.apple.com/fi/podcast/some-name/id1234567890",
+                Apple("1234567890".into()),
+            ),
+            (
+                "https://podcasts.apple.com/podcast/id42",
+                Apple("42".into()),
+            ),
+            (
+                "https://podcasts.apple.com/us/podcast/some-name/id7?i=1000123",
+                Apple("7".into()),
+            ),
+            (
+                "https://areena.yle.fi/podcastit/1-3821595",
+                Yle("1-3821595".into()),
+            ),
+            ("https://areena.yle.fi/1-3821595", Yle("1-3821595".into())),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse_show_link(input).unwrap(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn show_links_that_name_no_show_are_rejected() {
+        for input in [
+            "ftp://example.com/feed.xml",
+            "not a link",
+            "https://podcasts.apple.com/fi/podcast/some-name",
+            "https://areena.yle.fi/podcastit/ohjelmat/30-144",
+        ] {
+            assert!(parse_show_link(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn podcast_index_signs_key_secret_and_time() {
+        // sha1("ks1700000000"), computed with sha1sum.
+        let headers = podcast_index_headers("k", "s", 1_700_000_000);
+        assert_eq!(headers[0], ("X-Auth-Key", "k".to_string()));
+        assert_eq!(headers[1], ("X-Auth-Date", "1700000000".to_string()));
+        assert_eq!(
+            headers[2],
+            (
+                "Authorization",
+                "e5b405233537c8825f2c365d91c7dec6669650de".to_string()
+            )
+        );
+    }
 
     const FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/">

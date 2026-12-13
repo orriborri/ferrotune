@@ -1484,7 +1484,8 @@ enum SqlArg {
     I64(i64),
 }
 
-fn escape_like_pattern(value: &str) -> String {
+/// Escapes `%`, `_` and `\` for a LIKE pattern with `ESCAPE '\\'`.
+pub(crate) fn escape_like_pattern(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('%', "\\%")

@@ -193,6 +193,54 @@ pub async fn list_episodes(database: &Database, feed_id: i64) -> Result<Vec<Podc
         .await?)
 }
 
+/// Episodes of the user's own Subscriptions whose title or Show Notes contain
+/// `query`, ignoring case, except the ones the user has Discarded. Newest first,
+/// at most `limit`.
+pub async fn search_episodes_for_user(
+    database: &Database,
+    user_id: i64,
+    query: &str,
+    limit: u64,
+) -> Result<Vec<PodcastEpisode>> {
+    use entity::podcast_episodes::{Column, Entity};
+    use entity::podcast_subscriptions;
+    use sea_orm::sea_query::{Condition, ExprTrait, Func, LikeExpr};
+
+    let pattern = format!(
+        "%{}%",
+        crate::api::smart_playlists::escape_like_pattern(&query.to_lowercase())
+    );
+    let subscribed_feeds = podcast_subscriptions::Entity::find()
+        .select_only()
+        .column(podcast_subscriptions::Column::FeedId)
+        .filter(podcast_subscriptions::Column::UserId.eq(user_id))
+        .into_query();
+    let discarded_episodes = entity::podcast_episode_user_states::Entity::find()
+        .select_only()
+        .column(entity::podcast_episode_user_states::Column::EpisodeId)
+        .filter(entity::podcast_episode_user_states::Column::UserId.eq(user_id))
+        .filter(entity::podcast_episode_user_states::Column::Discarded.eq(true))
+        .into_query();
+    // shortcut: SQLite's lower() folds ASCII only, so non-ASCII titles match case-sensitively there; use a Unicode case fold if that matters.
+    let contains = |column: Column| {
+        Expr::expr(Func::lower(Expr::col((Entity, column))))
+            .like(LikeExpr::new(pattern.clone()).escape('\\'))
+    };
+    Ok(Entity::find()
+        .filter(Column::FeedId.in_subquery(subscribed_feeds))
+        .filter(Column::Id.not_in_subquery(discarded_episodes))
+        .filter(
+            Condition::any()
+                .add(contains(Column::Title))
+                .add(contains(Column::ShowNotes)),
+        )
+        .order_by_with_nulls(Column::PublishedAt, Order::Desc, NullOrdering::Last)
+        .order_by(Column::Id, Order::Desc)
+        .limit(limit)
+        .all(database.conn())
+        .await?)
+}
+
 /// Whether any Episode has a Song, which blocks changing the Podcast Library.
 pub async fn any_episode_downloaded(database: &Database) -> Result<bool> {
     use entity::podcast_episodes::{Column, Entity};
