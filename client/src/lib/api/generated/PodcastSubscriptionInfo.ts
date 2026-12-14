@@ -9,4 +9,8 @@ export type PodcastSubscriptionInfo = { id: number, url: string, title: string |
 /**
  * `null` means All.
  */
-backlogCount: number | null, paused: boolean, labels: Array<string>, subscribedAt: string, };
+backlogCount: number | null, paused: boolean, 
+/**
+ * Playback rate for the show's Episodes, between 0.5 and 3.0.
+ */
+playbackSpeed: number, labels: Array<string>, subscribedAt: string, };

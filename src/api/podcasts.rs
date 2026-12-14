@@ -97,6 +97,8 @@ pub struct PodcastSubscriptionInfo {
     #[ts(type = "number | null")]
     pub backlog_count: Option<i64>,
     pub paused: bool,
+    /// Playback rate for the show's Episodes, between 0.5 and 3.0.
+    pub playback_speed: f64,
     pub labels: Vec<String>,
     #[ts(type = "string")]
     pub subscribed_at: DateTime<Utc>,
@@ -118,6 +120,7 @@ impl PodcastSubscriptionInfo {
             rolling_count: subscription.rolling_count,
             backlog_count: subscription.backlog_count,
             paused: subscription.paused,
+            playback_speed: subscription.playback_speed,
             labels,
             subscribed_at: subscription.subscribed_at.with_timezone(&Utc),
         }
@@ -154,7 +157,13 @@ pub struct UpdatePodcastSubscriptionRequest {
     #[serde(default, deserialize_with = "some_option")]
     #[ts(type = "number | null", optional)]
     pub backlog_count: Option<Option<i64>>,
+    /// Playback rate for the show's Episodes, from 0.5 to 3.0.
+    #[ts(optional)]
+    pub playback_speed: Option<f64>,
 }
+
+/// The playback rates the server accepts.
+const PLAYBACK_SPEED_RANGE: std::ops::RangeInclusive<f64> = 0.5..=3.0;
 
 /// Reads a field that may be `null`: an absent field stays `None` (serde's
 /// default), and `null` reads as `Some(None)`.
@@ -547,6 +556,14 @@ pub async fn update_subscription(
     {
         return Err(Error::InvalidRequest("backlogCount must be 0 or more".to_string()).into());
     }
+    if request
+        .playback_speed
+        .is_some_and(|speed| !PLAYBACK_SPEED_RANGE.contains(&speed))
+    {
+        return Err(
+            Error::InvalidRequest("playbackSpeed must be between 0.5 and 3.0".to_string()).into(),
+        );
+    }
     let labels = request.labels.map(clean_labels);
     podcasts::update_subscription(
         database,
@@ -556,6 +573,7 @@ pub async fn update_subscription(
         request.paused,
         labels.as_deref(),
         request.backlog_count,
+        request.playback_speed,
     )
     .await?;
     crate::podcasts::refresh_wanted(database, current.feed_id).await?;
@@ -626,6 +644,8 @@ pub struct PodcastEpisodeView {
     pub position_ms: i64,
     pub discarded: bool,
     pub fetched: bool,
+    /// The caller's Subscription's playback rate for the show.
+    pub playback_speed: f64,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -739,6 +759,7 @@ async fn episode_views(
                 position_ms,
                 discarded: state.is_some_and(|s| s.discarded),
                 fetched: state.is_some_and(|s| s.fetched),
+                playback_speed: subscription.playback_speed,
             }
         })
         .collect())

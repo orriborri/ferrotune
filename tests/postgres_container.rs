@@ -561,6 +561,7 @@ fn test_postgres_seaorm_entities_round_trip() {
             Some(true),
             None,
             None,
+            Some(1.5),
         )
         .await
         .unwrap();
@@ -572,6 +573,7 @@ fn test_postgres_seaorm_entities_round_trip() {
         assert_eq!(updated.retention, "rolling");
         assert_eq!(updated.rolling_count, Some(3));
         assert!(updated.paused);
+        assert_eq!(updated.playback_speed, 1.5);
 
         // Show Notes search, case-insensitive with a LIKE escape, runs on Postgres.
         let found = podcasts::search_episodes_for_user(&database, subscriber.id, "RENAMED", 50)

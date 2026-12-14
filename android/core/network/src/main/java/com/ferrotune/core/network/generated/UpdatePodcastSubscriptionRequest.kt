@@ -16,4 +16,5 @@ data class UpdatePodcastSubscriptionRequest(
     val labels: List<String>? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val backlogCount: JsonElement? = null,
+    val playbackSpeed: Double? = null,
 )

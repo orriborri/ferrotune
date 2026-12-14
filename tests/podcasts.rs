@@ -3282,3 +3282,87 @@ fn audiobookshelf_import_subscribes_links_episodes_and_progress_and_reruns_clean
 
     let _ = std::fs::remove_file(&abs_db);
 }
+
+#[test]
+fn playback_speed_is_per_subscription_and_checked_on_patch() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let _library = podcast_library(&admin, "speed");
+    admin.create_user("speed-listener");
+    let listener = admin.as_user("speed-listener");
+    let url = feeds.url("/feed.xml");
+    let subscription = subscribe_and_check(&admin, &url, "rolling", Some(1));
+    let listener_subscription = subscribe_and_check(&listener, &url, "archive", None);
+    let path = format!("podcasts/subscriptions/{subscription}");
+
+    let listed: Value = admin.get("podcasts/subscriptions").json().unwrap();
+    assert_eq!(listed["subscriptions"][0]["playbackSpeed"], 1.0);
+    for speed in [0.4, 3.5, 0.0] {
+        assert_eq!(
+            admin
+                .patch(&path, json!({ "playbackSpeed": speed }))
+                .status(),
+            400,
+            "{speed} is out of range"
+        );
+    }
+    // A refused speed leaves the stored one alone.
+    assert_eq!(
+        episodes_of(&admin, subscription)["episodes"][0]["playbackSpeed"],
+        1.0
+    );
+
+    for speed in [0.5, 1.5, 3.0] {
+        let patched: Value = admin
+            .patch(&path, json!({ "playbackSpeed": speed }))
+            .json()
+            .unwrap();
+        assert_eq!(patched["playbackSpeed"], speed);
+    }
+    let patched: Value = admin
+        .patch(&path, json!({ "playbackSpeed": 1.5 }))
+        .json()
+        .unwrap();
+    assert_eq!(patched["playbackSpeed"], 1.5);
+    // Other fields leave the speed alone.
+    let paused: Value = admin
+        .patch(&path, json!({ "paused": true }))
+        .json()
+        .unwrap();
+    assert_eq!(paused["playbackSpeed"], 1.5);
+
+    // Episodes carry the caller's speed, and so does the view behind a Song.
+    let listing = episodes_of(&admin, subscription);
+    assert!(listing["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|episode| episode["playbackSpeed"] == 1.5));
+    let song_id = listing["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|episode| episode["songId"].as_str())
+        .expect("the rolling subscription keeps one episode downloaded")
+        .to_string();
+    let song: Value = admin
+        .get(&format!("podcasts/songs/{song_id}/episode"))
+        .json()
+        .unwrap();
+    assert_eq!(song["playbackSpeed"], 1.5);
+
+    // The other user's subscription to the same feed keeps its own speed.
+    let theirs = episodes_of(&listener, listener_subscription);
+    assert!(theirs["episodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|episode| episode["playbackSpeed"] == 1.0));
+    assert_eq!(
+        listener
+            .patch(&path, json!({ "playbackSpeed": 2.0 }))
+            .status(),
+        404
+    );
+}
