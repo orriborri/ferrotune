@@ -9,4 +9,8 @@ labels: Array<string> | null,
 /**
  * The newest N older episodes to keep; `null` means All. Absent leaves it.
  */
-backlogCount?: number | null, };
+backlogCount?: number | null, 
+/**
+ * Playback rate for the show's Episodes, from 0.5 to 3.0.
+ */
+playbackSpeed?: number, };

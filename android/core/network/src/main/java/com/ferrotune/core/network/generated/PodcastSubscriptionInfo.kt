@@ -21,6 +21,7 @@ data class PodcastSubscriptionInfo(
     val rollingCount: Long? = null,
     val backlogCount: Long? = null,
     val paused: Boolean,
+    val playbackSpeed: Double,
     val labels: List<String>,
     val subscribedAt: String,
 )

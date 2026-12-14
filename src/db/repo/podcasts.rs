@@ -345,6 +345,7 @@ pub async fn create_subscription(
         rolling_count: Set(rolling_count),
         backlog_count: Set(backlog_count),
         paused: Set(false),
+        playback_speed: Set(1.0),
         subscribed_at: Set(Utc::now().fixed_offset()),
         ..Default::default()
     }
@@ -429,7 +430,8 @@ pub async fn find_subscription_for_user(
 
 /// Sets the retention, and pauses or resumes when `paused` is given. Replaces
 /// the labels when `labels` is given, and the backlog when `backlog_count` is
-/// given (`Some(None)` means All).
+/// given (`Some(None)` means All). Sets the playback speed when given.
+#[allow(clippy::too_many_arguments)]
 pub async fn update_subscription(
     database: &Database,
     id: i64,
@@ -438,6 +440,7 @@ pub async fn update_subscription(
     paused: Option<bool>,
     labels: Option<&[String]>,
     backlog_count: Option<Option<i64>>,
+    playback_speed: Option<f64>,
 ) -> Result<()> {
     let txn = database.conn().begin().await?;
     let current = entity::podcast_subscriptions::Entity::find_by_id(id)
@@ -457,6 +460,7 @@ pub async fn update_subscription(
         paused: paused.map_or(NotSet, Set),
         paused_at,
         backlog_count: backlog_count.map_or(NotSet, Set),
+        playback_speed: playback_speed.map_or(NotSet, Set),
         ..Default::default()
     }
     .update(&txn)
@@ -1104,6 +1108,7 @@ mod tests {
             None,
             Some(&["news".into(), "tech".into()]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1114,6 +1119,7 @@ mod tests {
             Some(5),
             None,
             Some(&["tech".into()]),
+            None,
             None,
         )
         .await

@@ -51,6 +51,8 @@ import {
   isHistoryCleanup,
 } from "@/lib/hooks/use-back-button-close";
 import { Button } from "@/components/ui/button";
+import { PlaybackSpeedButton } from "@/components/player/playback-speed-button";
+import { SleepTimerButton } from "@/components/player/sleep-timer-button";
 import { Slider } from "@/components/ui/slider";
 import { CoverImage } from "@/components/shared/cover-image";
 import { WaveformProgressBar } from "@/components/player/waveform-progress-bar";
@@ -1720,12 +1722,16 @@ export function FullscreenPlayer() {
                   />
                 )}
 
+                <div className="ml-auto flex items-center gap-2">
+                  <PlaybackSpeedButton className="rounded-full" />
+                  <SleepTimerButton className="rounded-full" />
+                </div>
                 {/* Queue button */}
                 <Button
                   variant="outline"
                   size="sm"
                   className={cn(
-                    "ml-auto rounded-full gap-2",
+                    "rounded-full gap-2",
                     showSideQueue && "bg-white/15",
                   )}
                   aria-pressed={hasRoomForSideQueue ? showSideQueue : undefined}

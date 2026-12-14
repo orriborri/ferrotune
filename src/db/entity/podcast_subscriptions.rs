@@ -1,7 +1,7 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "podcast_subscriptions")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -15,6 +15,8 @@ pub struct Model {
     /// `None` means All.
     pub backlog_count: Option<i64>,
     pub paused: bool,
+    /// Playback rate for this show's Episodes, 0.5 to 3.0.
+    pub playback_speed: f64,
     /// When the Subscription was paused; Episodes first seen after it are not kept for it.
     pub paused_at: Option<DateTimeWithTimeZone>,
     pub subscribed_at: DateTimeWithTimeZone,

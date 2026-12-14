@@ -1931,6 +1931,7 @@ mod sync_tests {
             rolling_count,
             backlog_count,
             paused: false,
+            playback_speed: 1.0,
             paused_at: None,
             subscribed_at: at(subscribed_day),
         }

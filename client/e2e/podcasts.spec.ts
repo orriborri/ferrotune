@@ -216,6 +216,15 @@ async function shownSeconds(page: Page): Promise<number> {
     .reduce((total, part) => total * 60 + part, 0);
 }
 
+/** Playback rates of the audio elements that have a source. */
+async function audioPlaybackRates(page: Page): Promise<number[]> {
+  return page.evaluate(() =>
+    Array.from(document.querySelectorAll("audio"))
+      .filter((element) => element.currentSrc !== "")
+      .map((element) => element.playbackRate),
+  );
+}
+
 test.describe("Podcasts", () => {
   test("admin chooses the Podcast Library and the page follows", async ({
     authenticatedPage: page,
@@ -491,6 +500,233 @@ test.describe("Podcasts", () => {
       await expect(
         page.getByRole("heading", { level: 1, name: FEED_TITLE }),
       ).toBeVisible();
+    } finally {
+      await feed.close();
+      fs.rmSync(library.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("sets a show's playback speed, applies it to the audio and keeps it after reload", async ({
+    authenticatedPage: page,
+    server,
+  }) => {
+    const library = await addPodcastLibrary(server);
+    await apiJson(server, "PUT", "/api/config", {
+      podcastLibraryFolderId: library.folderId,
+    });
+    const feed = await startFeedServer();
+    try {
+      const subscription = await apiJson(
+        server,
+        "POST",
+        "/api/podcasts/subscriptions",
+        {
+          url: feed.feedUrl,
+          retention: "rolling",
+          rollingCount: 5,
+          backlogCount: 1,
+          labels: [],
+        },
+      );
+      const episodeRow = page
+        .getByTestId("podcast-episode")
+        .filter({ hasText: EPISODE_TITLE });
+      const speedButton = page
+        .getByTestId("player-bar")
+        .getByRole("button", { name: /^Playback speed/ });
+
+      await gotoAppPath(page, `/podcasts/${subscription.id}`);
+      await expectDownloaded(page, episodeRow);
+      // Nothing plays yet, so there is no speed control.
+      await expect(speedButton).toHaveCount(0);
+
+      await episodeRow
+        .getByRole("button", { name: "Play", exact: true })
+        .click();
+      await expect(page.getByTestId("player-bar")).toContainText(EPISODE_TITLE);
+      await expect(speedButton).toHaveText("1×");
+      await speedButton.click();
+      await page.getByRole("button", { name: "1.5×", exact: true }).click();
+      await expect(speedButton).toHaveText("1.5×");
+      await expect.poll(() => audioPlaybackRates(page)).toContain(1.5);
+
+      await page.reload();
+      await episodeRow
+        .getByRole("button", { name: "Play", exact: true })
+        .click();
+      await expect(speedButton).toHaveText("1.5×");
+      await expect.poll(() => audioPlaybackRates(page)).toContain(1.5);
+      await expect
+        .poll(async () => {
+          const response = await fetch(
+            `${server.url}/api/podcasts/subscriptions`,
+            { headers: { Authorization: basicAuth(server) } },
+          );
+          const listing = (await response.json()) as {
+            subscriptions: { id: number; playbackSpeed: number }[];
+          };
+          return listing.subscriptions.find(
+            (item) => item.id === subscription.id,
+          )?.playbackSpeed;
+        })
+        .toBe(1.5);
+    } finally {
+      await feed.close();
+      fs.rmSync(library.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a sleep timer set to end of track pauses before the Episode ends and restores the volume", async ({
+    authenticatedPage: page,
+    server,
+  }) => {
+    const library = await addPodcastLibrary(server);
+    await apiJson(server, "PUT", "/api/config", {
+      podcastLibraryFolderId: library.folderId,
+    });
+    const feed = await startFeedServer();
+    try {
+      const subscription = await apiJson(
+        server,
+        "POST",
+        "/api/podcasts/subscriptions",
+        {
+          url: feed.feedUrl,
+          retention: "rolling",
+          rollingCount: 5,
+          backlogCount: 1,
+          labels: [],
+        },
+      );
+      const episodeRow = page
+        .getByTestId("podcast-episode")
+        .filter({ hasText: EPISODE_TITLE });
+      const playerBar = page.getByTestId("player-bar");
+      const sleepButton = playerBar.getByRole("button", {
+        name: "Sleep timer",
+      });
+
+      await gotoAppPath(page, `/podcasts/${subscription.id}`);
+      await expectDownloaded(page, episodeRow);
+      await episodeRow
+        .getByRole("button", { name: "Play", exact: true })
+        .click();
+      await expect(playerBar).toContainText(EPISODE_TITLE);
+
+      // A minute timer counts down, and cancelling it clears the countdown.
+      await sleepButton.click();
+      await page
+        .getByRole("button", { name: "5 minutes", exact: true })
+        .click();
+      await expect(
+        playerBar.getByRole("button", { name: /^Sleep timer, 4:\d\d$/ }),
+      ).toBeVisible();
+      await playerBar.getByRole("button", { name: /^Sleep timer/ }).click();
+      await page
+        .getByRole("button", { name: "Cancel timer", exact: true })
+        .click();
+      await expect(
+        playerBar.getByRole("button", { name: "Sleep timer", exact: true }),
+      ).toBeVisible();
+
+      await playerBar
+        .getByRole("button", { name: "Sleep timer", exact: true })
+        .click();
+      await page
+        .getByRole("button", { name: "End of track", exact: true })
+        .click();
+      await expect(
+        playerBar.getByRole("button", { name: /End of track/ }),
+      ).toBeVisible();
+
+      // Playback stops just before the end, so the queue doesn't move on.
+      await expect(
+        playerBar.getByRole("button", { name: "Play", exact: true }).first(),
+      ).toBeVisible({ timeout: 40_000 });
+      const stopped = await page.evaluate(() => {
+        const audio = Array.from(document.querySelectorAll("audio")).find(
+          (element) => element.currentSrc !== "",
+        );
+        return audio
+          ? {
+              remaining: audio.duration - audio.currentTime,
+              volume: audio.volume,
+            }
+          : null;
+      });
+      expect(stopped).not.toBeNull();
+      expect(stopped!.remaining).toBeGreaterThan(0.1);
+      // The fade is over and the volume is back at the user's setting.
+      expect(stopped!.volume).toBe(1);
+      await expect(
+        playerBar.getByRole("button", { name: "Sleep timer", exact: true }),
+      ).toBeVisible();
+    } finally {
+      await feed.close();
+      fs.rmSync(library.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a sleep timer at end of track ends with the queue and plays nothing more", async ({
+    authenticatedPage: page,
+    server,
+  }) => {
+    const library = await addPodcastLibrary(server);
+    await apiJson(server, "PUT", "/api/config", {
+      podcastLibraryFolderId: library.folderId,
+    });
+    const feed = await startFeedServer();
+    try {
+      const subscription = await apiJson(
+        server,
+        "POST",
+        "/api/podcasts/subscriptions",
+        {
+          url: feed.feedUrl,
+          retention: "rolling",
+          rollingCount: 5,
+          backlogCount: 1,
+          labels: [],
+        },
+      );
+      const episodeRow = page
+        .getByTestId("podcast-episode")
+        .filter({ hasText: EPISODE_TITLE });
+      const playerBar = page.getByTestId("player-bar");
+      const sleepButton = playerBar.getByRole("button", {
+        name: /^Sleep timer/,
+      });
+
+      await gotoAppPath(page, `/podcasts/${subscription.id}`);
+      await expectDownloaded(page, episodeRow);
+      await episodeRow
+        .getByRole("button", { name: "Play", exact: true })
+        .click();
+      await expect(playerBar).toContainText(EPISODE_TITLE);
+
+      await sleepButton.click();
+      await page
+        .getByRole("button", { name: "End of track", exact: true })
+        .click();
+      await expect(
+        playerBar.getByRole("button", { name: /End of track/ }),
+      ).toBeVisible();
+
+      // The queue has no next track, so skipping ends it: the timer ends with it.
+      await playerBar
+        .getByRole("button", { name: "Next", exact: true })
+        .first()
+        .click();
+      await expect(
+        playerBar.getByRole("button", { name: "Sleep timer", exact: true }),
+      ).toBeVisible({ timeout: 10_000 });
+      await page.waitForTimeout(1000);
+      const playing = await page.evaluate(() =>
+        Array.from(document.querySelectorAll("audio")).some(
+          (element) => element.currentSrc !== "" && !element.paused,
+        ),
+      );
+      expect(playing).toBe(false);
     } finally {
       await feed.close();
       fs.rmSync(library.dir, { recursive: true, force: true });

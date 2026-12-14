@@ -24,4 +24,5 @@ data class PodcastEpisodeView(
     val positionMs: Long,
     val discarded: Boolean,
     val fetched: Boolean,
+    val playbackSpeed: Double,
 )

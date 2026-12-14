@@ -15,6 +15,7 @@ import {
 import { currentSongAtom } from "@/lib/store/server-queue";
 import { isAudioOwnerAtom, isRemoteControllingAtom } from "@/lib/store/session";
 import { useAudioEngine } from "@/lib/audio/hooks";
+import { audioElements } from "@/lib/audio/web-audio";
 
 /** Saves the position this often while playing, so a closed tab loses at most this much. */
 const PROGRESS_INTERVAL_MS = 15_000;
@@ -30,10 +31,34 @@ interface PendingProgress {
 export const songEpisodeQueryKey = (songId: string) =>
   ["podcasts", "song-episode", songId] as const;
 
+/** The Episode behind a Song, or null for a music Song. Shared by the progress hook and the player controls. */
+export function useSongEpisode(songId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: songEpisodeQueryKey(songId ?? ""),
+    queryFn: async (): Promise<PodcastEpisodeView | null> => {
+      const client = getClient();
+      if (!client || songId === null) throw new Error("Not connected");
+      try {
+        return await client.getPodcastSongEpisode(songId);
+      } catch (error) {
+        if (error instanceof FerrotuneApiError && error.status === 404) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    enabled: songId !== null && enabled,
+    retry: false,
+    // A music Song stays "not an Episode"; an Episode is refetched for its fresh position.
+    staleTime: (query) => (query.state.data === null ? Infinity : 0),
+  });
+}
+
 /** Best effort: a failed save is retried by the next one, and the player never waits on it. */
 function saveProgress(queryClient: QueryClient, pending: PendingProgress) {
   const client = getClient();
-  if (!client || pending.seconds <= 0) return;
+  // Under 1 s is a sleep-timer pause at the start of the next track, not listening.
+  if (!client || pending.seconds < 1) return;
   client
     .savePodcastProgress(pending.episodeId, Math.round(pending.seconds * 1000))
     .then((view) =>
@@ -61,25 +86,7 @@ export function usePodcastProgress() {
   const songId = currentSong?.id ?? null;
   const audible = isAudioOwner && !isRemoteControlling;
 
-  const { data: episode, fetchStatus } = useQuery({
-    queryKey: songEpisodeQueryKey(songId ?? ""),
-    queryFn: async (): Promise<PodcastEpisodeView | null> => {
-      const client = getClient();
-      if (!client || songId === null) throw new Error("Not connected");
-      try {
-        return await client.getPodcastSongEpisode(songId);
-      } catch (error) {
-        if (error instanceof FerrotuneApiError && error.status === 404) {
-          return null;
-        }
-        throw error;
-      }
-    },
-    enabled: songId !== null && audible,
-    retry: false,
-    // A music Song stays "not an Episode"; an Episode is refetched for its fresh position.
-    staleTime: (query) => (query.state.data === null ? Infinity : 0),
-  });
+  const { data: episode, fetchStatus } = useSongEpisode(songId, audible);
   const episodeId = episode?.id ?? null;
   const episodeDuration = episode?.durationSeconds ?? null;
 
@@ -206,4 +213,26 @@ export function usePodcastProgress() {
       seek(episode.positionMs / 1000);
     }
   }, [episode, songId, playbackState, fetchStatus, audible, seek]);
+}
+
+/**
+ * Plays the current podcast Episode at its show's speed, and music at 1x. Set
+ * on both audio elements, since the next track may load into either. Mounted
+ * per account (see AccountPlayerHooks), so its query uses the current client.
+ */
+export function usePodcastPlaybackRate() {
+  const songId = useAtomValue(currentSongAtom)?.id ?? null;
+  const isAudioOwner = useAtomValue(isAudioOwnerAtom);
+  const isRemoteControlling = useAtomValue(isRemoteControllingAtom);
+  const audible = isAudioOwner && !isRemoteControlling;
+  const { data: episode } = useSongEpisode(songId, audible);
+  const rate = audible && episode ? episode.playbackSpeed : 1;
+  useEffect(() => {
+    for (const el of audioElements) {
+      if (!el) continue;
+      el.defaultPlaybackRate = rate;
+      el.playbackRate = rate;
+      el.preservesPitch = true;
+    }
+  }, [rate, songId]);
 }

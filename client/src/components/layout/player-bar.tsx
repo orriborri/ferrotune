@@ -43,6 +43,8 @@ import {
   hapticDouble,
 } from "@/lib/utils/haptic";
 import { Button } from "@/components/ui/button";
+import { PlaybackSpeedButton } from "@/components/player/playback-speed-button";
+import { SleepTimerButton } from "@/components/player/sleep-timer-button";
 import { Slider } from "@/components/ui/slider";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -1432,6 +1434,9 @@ export function PlayerBar() {
               playbackState={playbackState}
             />
           </div>
+          {/* Below sm the mini bar has no room; fullscreen keeps both. */}
+          <PlaybackSpeedButton className="hidden sm:inline-flex" />
+          <SleepTimerButton className="hidden sm:inline-flex" />
           {/* Queue button */}
           <QueueButton />
           {/* Desktop volume controls */}

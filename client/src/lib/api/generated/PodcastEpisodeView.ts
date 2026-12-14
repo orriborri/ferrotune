@@ -8,4 +8,8 @@ export type PodcastEpisodeView = { id: number,
 /**
  * The caller's Subscription the Episode belongs to, for linking to its show.
  */
-subscriptionId: number, title: string, showNotes: string | null, artworkUrl: string | null, publishedAt: string | null, durationSeconds: number | null, season: number | null, episodeNumber: number | null, link: string | null, songId: string | null, started: boolean, played: boolean, positionMs: number, discarded: boolean, fetched: boolean, };
+subscriptionId: number, title: string, showNotes: string | null, artworkUrl: string | null, publishedAt: string | null, durationSeconds: number | null, season: number | null, episodeNumber: number | null, link: string | null, songId: string | null, started: boolean, played: boolean, positionMs: number, discarded: boolean, fetched: boolean, 
+/**
+ * The caller's Subscription's playback rate for the show.
+ */
+playbackSpeed: number, };
