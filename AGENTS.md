@@ -712,3 +712,17 @@ Examples of code that usually should be deleted rather than retained:
 - Fallback code paths for old config/request/response shapes.
 - Dual-writing to both old and new schemas.
 - `#[deprecated]` wrappers with no internal callers.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in GitHub Issues on the fork orriborri/ferrotune (not upstream). See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, unchanged. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
