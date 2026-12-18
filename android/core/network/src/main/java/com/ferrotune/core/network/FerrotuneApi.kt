@@ -80,6 +80,7 @@ import com.ferrotune.core.network.generated.PlaylistSharesResponse
 import com.ferrotune.core.network.generated.PlaylistSongsResponse
 import com.ferrotune.core.network.generated.PodcastEpisodeView
 import com.ferrotune.core.network.generated.PodcastEpisodesResponse
+import com.ferrotune.core.network.generated.PodcastSubscriptionInfo
 import com.ferrotune.core.network.generated.PodcastSubscriptionsResponse
 import com.ferrotune.core.network.generated.PreferencesResponse
 import com.ferrotune.core.network.generated.SavePodcastProgressRequest
@@ -105,6 +106,7 @@ import com.ferrotune.core.network.generated.StatsResponse
 import com.ferrotune.core.network.generated.TransferPlaylistOwnershipRequest
 import com.ferrotune.core.network.generated.UnmatchEntryRequest
 import com.ferrotune.core.network.generated.UpdatePlaylistRequest
+import com.ferrotune.core.network.generated.UpdatePodcastSubscriptionRequest
 import com.ferrotune.core.network.generated.UpdatePreferencesRequest
 import com.ferrotune.core.network.generated.UpdateSmartPlaylistRequest
 import com.ferrotune.core.network.generated.UserInfo
@@ -542,6 +544,13 @@ interface FerrotuneApi {
     /** The caller's Subscriptions and the Podcast Library standing (see `PodcastLibraryState`). */
     @GET("api/podcasts/subscriptions")
     suspend fun podcastSubscriptions(): PodcastSubscriptionsResponse
+
+    /** Changes only the fields given; the show's playback speed is one of them. */
+    @PATCH("api/podcasts/subscriptions/{id}")
+    suspend fun updatePodcastSubscription(
+        @Path("id") subscriptionId: Long,
+        @Body request: UpdatePodcastSubscriptionRequest,
+    ): PodcastSubscriptionInfo
 
     /** One page of a Subscription's Episodes, newest first; discarded ones only when asked. */
     @GET("api/podcasts/subscriptions/{id}/episodes")

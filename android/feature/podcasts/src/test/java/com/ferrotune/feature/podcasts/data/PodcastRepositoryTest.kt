@@ -15,6 +15,7 @@ import org.junit.Test
 
 class PodcastRepositoryTest {
     private fun subscription(id: Long, title: String) = PodcastSubscriptionInfo(
+        playbackSpeed = 1.0,
         id = id,
         url = "https://feeds.example.test/$id.xml",
         title = title,
@@ -33,6 +34,7 @@ class PodcastRepositoryTest {
     )
 
     private fun episode(id: Long, played: Boolean) = PodcastEpisodeView(
+        playbackSpeed = 1.0,
         id = id,
         subscriptionId = 1,
         title = "Episode $id",

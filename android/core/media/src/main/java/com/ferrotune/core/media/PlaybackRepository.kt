@@ -183,6 +183,15 @@ class PlaybackRepository @Inject constructor(
 
     suspend fun setVolume(volume: Float) = awaitService().setVolume(volume)
 
+    /** See [PlaybackService.setSleepTimer]. */
+    suspend fun setSleepTimer(timer: SleepTimerSpec?) {
+        val service = awaitService()
+        withContext(Dispatchers.Main.immediate) { service.setSleepTimer(timer) }
+    }
+
+    /** See [PlaybackService.setPodcastPlaybackSpeed]. */
+    suspend fun setPodcastPlaybackSpeed(speed: Double) = awaitService().setPodcastPlaybackSpeed(speed)
+
     suspend fun updateStarredState(starred: Boolean) = awaitService().updateStarredState(starred)
 
     override suspend fun applySettings(settings: PlaybackSettings) {

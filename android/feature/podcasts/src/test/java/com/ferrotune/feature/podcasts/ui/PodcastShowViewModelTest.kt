@@ -46,6 +46,7 @@ class PodcastShowViewModelTest {
     }
 
     private fun episode(id: Long, songId: String?) = PodcastEpisodeView(
+        playbackSpeed = 1.0,
         id = id,
         subscriptionId = 1,
         title = "Episode $id",

@@ -17,6 +17,7 @@ import com.ferrotune.core.media.PlaybackRepository
 import com.ferrotune.core.media.PlaybackSettingsRepository
 import com.ferrotune.core.media.PlaybackStarter
 import com.ferrotune.core.media.PlaybackStatus
+import com.ferrotune.core.media.SleepTimerSpec
 import com.ferrotune.core.media.SessionRemoteControl
 import com.ferrotune.core.media.TrackInfo
 import com.ferrotune.core.media.WaveformRepository
@@ -60,6 +61,11 @@ data class PlayerUiState(
     val castStatus: CastMediaStatus? = null,
     val progressBarStyle: String = "waveform",
     val waveform: WaveformData = WaveformData(),
+    /** The show's speed while this device plays an Episode; null hides the speed control. */
+    val episodeSpeed: Double? = null,
+    val sleepTimer: SleepTimerSpec? = null,
+    /** Another device owns playback: an end-of-track sleep timer is not offered. */
+    val isFollowing: Boolean = false,
 )
 
 /** The current song's waveform: flat bars while [loading], none when the song has no data. */
@@ -153,6 +159,9 @@ class PlayerViewModel @Inject constructor(
             error = errorMessage,
             cast = cast,
             castStatus = castStatus.takeIf { cast.isConnected },
+            episodeSpeed = playback.podcastPlaybackSpeed,
+            sleepTimer = playback.sleepTimer,
+            isFollowing = playback.isFollowing,
         )
     }
         .distinctUntilChanged()
@@ -343,5 +352,17 @@ class PlayerViewModel @Inject constructor(
 
     fun dismissError() {
         error.value = null
+    }
+
+    /** Sets the playing Episode's show speed; if the server refuses it the speed goes back and this says so. */
+    fun setEpisodeSpeed(speed: Double) {
+        viewModelScope.launch {
+            runCatching { repository.setPodcastPlaybackSpeed(speed) }
+                .onFailure { messages.failure("Couldn't change the playback speed", it) }
+        }
+    }
+
+    fun setSleepTimer(timer: SleepTimerSpec?) {
+        viewModelScope.launch { repository.setSleepTimer(timer) }
     }
 }

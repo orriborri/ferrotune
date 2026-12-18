@@ -82,6 +82,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import com.ferrotune.core.media.cast.CastMediaItem
 import com.ferrotune.core.media.cast.CastQueueSlice
+import com.ferrotune.core.network.dto.SessionCommandRequest
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -101,6 +102,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -120,6 +122,7 @@ class PlaybackService : MediaSessionService() {
         private const val TAG = "PlaybackService"
         private const val SCROBBLE_PATH = "/api/scrobbles"
         private const val PROGRESS_UPDATE_INTERVAL_MS = 1000L
+        private const val SLEEP_TICK_MS = 100L
         private const val ACTION_TOGGLE_STAR = "com.ferrotune.TOGGLE_STAR"
         // Keep a wider native window loaded so external controllers like Wear OS
         // can show more than one upcoming item from the active queue.
@@ -238,6 +241,20 @@ class PlaybackService : MediaSessionService() {
     // Separate user volume and ReplayGain gain, combined via applyVolume()
     private var userVolume: Float = 1f
     private var replayGainLinear: Float = 1f
+    // Sleep timer for this device; its fade multiplies the user volume (see applyVolume).
+    private val sleepTimer = SleepTimer()
+    private val sleepTickRunnable = object : Runnable {
+        override fun run() {
+            val trackTime = if (nativeOwnsSession) currentTrackTime() else null
+            if (sleepTimer.onTick(SystemClock.elapsedRealtime(), nativeOwnsSession, trackTime)) {
+                sleepTimerFired()
+            } else {
+                applyVolume()
+                handler.postDelayed(this, SLEEP_TICK_MS)
+            }
+        }
+    }
+    private val remotePauseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Custom session command for starring the current track
     private val starCommand = SessionCommand(ACTION_TOGGLE_STAR, Bundle.EMPTY)
     // Whether the currently playing track is starred (for WearOS button icon)
@@ -502,9 +519,11 @@ class PlaybackService : MediaSessionService() {
 
     private lateinit var readAhead: ReadAheadLoadControl
 
-    // Podcast resume and progress for the device that owns playback (see PodcastProgressTracker).
+    private val serverApi = ServiceFerrotuneApi { apiClient.getSessionConfigSnapshot() }
+
+    // Podcast resume, progress and show speed for the device that owns playback (see PodcastProgressTracker).
     private val podcastProgress = PodcastProgressTracker(
-        api = ServicePodcastProgressApi { apiClient.getSessionConfigSnapshot() },
+        api = ServicePodcastProgressApi(serverApi),
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
         // Offline queues cannot reach the server, so they never look up, seek or save.
         isOwner = { nativeOwnsSession && !isOfflinePlaybackQueue },
@@ -514,6 +533,10 @@ class PlaybackService : MediaSessionService() {
         seekTo = { seek(it) },
         now = { SystemClock.elapsedRealtime() },
         notEpisodeSongIds = PodcastProgressTracker.processNotEpisodeSongIds,
+        onEpisodeChanged = {
+            applyEngineSpeed()
+            emitStateChange()
+        },
     )
 
     private val progressRunnable = object : Runnable {
@@ -1031,6 +1054,7 @@ class PlaybackService : MediaSessionService() {
         handler.removeCallbacks(inactivityTimeoutRunnable)
         handler.removeCallbacks(preApplyGainRunnable)
         handler.removeCallbacks(stallWatchdogRunnable)
+        handler.removeCallbacks(sleepTickRunnable)
         handler.removeCallbacks(releaseForegroundHoldRunnable)
         stallMonitor.reset()
         clearPendingNetworkRetry("service destroy")
@@ -1371,8 +1395,74 @@ class PlaybackService : MediaSessionService() {
         isFetching = false
         resetScrobbleState()
         replayGainProcessor.clearPendingGain()
+        handler.removeCallbacks(sleepTickRunnable)
+        sleepTimer.cancel()
+        applyVolume()
         invalidateSessionExport()
         emitStateChange()
+    }
+
+    /**
+     * Starts [timer] on this device, replacing any running one; null cancels it.
+     * End of track needs this device to own playback, so it is ignored otherwise.
+     */
+    fun setSleepTimer(timer: SleepTimerSpec?) {
+        handler.removeCallbacks(sleepTickRunnable)
+        if (timer == null || (timer == SleepTimerSpec.EndOfTrack && !nativeOwnsSession)) {
+            sleepTimer.cancel()
+        } else {
+            sleepTimer.arm(timer)
+            handler.post(sleepTickRunnable)
+        }
+        applyVolume()
+        emitStateChange()
+    }
+
+    /** Changes the playing Episode's show speed; throws when the server does not keep it (the speed is restored). */
+    suspend fun setPodcastPlaybackSpeed(speed: Double) = podcastProgress.setPlaybackSpeed(speed)
+
+    /** The time left of the item playing, in media time; null when its length is unknown. */
+    private fun currentTrackTime(): TrackTime? {
+        val durationMs = absoluteDurationMs(currentTrack?.durationMs ?: 0, player.duration, seekTimeOffsetMs)
+        if (durationMs <= 0) return null
+        return TrackTime(
+            remainingSeconds = (durationMs - getAbsolutePlaybackPositionMs()) / 1000.0,
+            durationSeconds = durationMs / 1000.0,
+        )
+    }
+
+    /** The sleep timer ended: pause here, or pause the device this one controls. */
+    private fun sleepTimerFired() {
+        handler.removeCallbacks(sleepTickRunnable)
+        if (nativeOwnsSession) pause() else sendRemotePause()
+        applyVolume()
+        emitStateChange()
+    }
+
+    /** Pauses the followed device with the same command the remote pause button sends. */
+    private fun sendRemotePause() {
+        val sessionId = apiClient.currentSessionId() ?: return
+        val clientId = apiClient.getClientId()
+        remotePauseScope.launch {
+            try {
+                serverApi.api()?.sessionCommand(
+                    sessionId,
+                    SessionCommandRequest(
+                        action = "pause",
+                        clientName = SessionRemoteControl.CLIENT_NAME,
+                        clientId = clientId,
+                    ),
+                )
+            } catch (e: Exception) {
+                NativeAudioLogger.warn(TAG, "sleep_remote_pause_failed", "Sleep timer could not pause the other device", mapOf("error" to e.message))
+            }
+        }
+    }
+
+    /** Plays the current Episode at its show's speed, and everything else at 1x. */
+    private fun applyEngineSpeed() {
+        val speed = engineSpeed(podcastProgress.current, nativeOwnsSession && !isOfflinePlaybackQueue)
+        if (player.playbackParameters.speed != speed) player.setPlaybackSpeed(speed)
     }
 
     fun seek(positionMs: Long) {
@@ -4209,11 +4299,12 @@ class PlaybackService : MediaSessionService() {
      * so player.volume only reflects the user's volume setting.
      */
     private fun applyVolume() {
+        val volume = userVolume * sleepTimer.volumeFactor
         // If we're in a transition, update the saved volume too
         if (transitionSavedVolume != null) {
-            transitionSavedVolume = userVolume
+            transitionSavedVolume = volume
         } else {
-            player.volume = userVolume
+            player.volume = volume
         }
     }
 
@@ -4640,6 +4731,8 @@ class PlaybackService : MediaSessionService() {
             sessionOwnerClientName = sessionOwnerClientName,
             sessionOwnerClientId = sessionOwnerClientId,
             remote = remotePlayback.takeIf { !nativeOwnsSession },
+            podcastPlaybackSpeed = podcastProgress.current?.takeIf { nativeOwnsSession }?.playbackSpeed,
+            sleepTimer = sleepTimer.spec,
         )
     }
 
@@ -5248,6 +5341,10 @@ class PlaybackService : MediaSessionService() {
                 ),
             )
 
+            if (playbackState == Player.STATE_ENDED && nativeOwnsSession && sleepTimer.onTrackEnded()) {
+                sleepTimerFired()
+            }
+
             // Restore volume after track transition completes
             if (playbackState == Player.STATE_READY) {
                 refreshAudioOutputRouteSnapshot("playback ready")
@@ -5542,6 +5639,7 @@ class PlaybackService : MediaSessionService() {
             setCurrentTrack(nextTrack)
             podcastProgress.onItemChanged(nextTrack?.id)
             applyTrackReplayGain(currentTrack)
+            if (nativeOwnsSession && sleepTimer.onTrackEnded()) sleepTimerFired()
             resetScrobbleState()
             invalidateSessionExport()
             emitTrackChange()

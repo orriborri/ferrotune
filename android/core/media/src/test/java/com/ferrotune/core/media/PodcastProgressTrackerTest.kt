@@ -6,14 +6,24 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PodcastProgressTrackerTest {
-    private class FakePodcastApi(private val episodes: Map<String, PodcastEpisodeView> = emptyMap()) : PodcastProgressApi {
+    private class FakePodcastApi(
+        private val episodes: Map<String, PodcastEpisodeView> = emptyMap(),
+        private val failSpeed: Boolean = false,
+    ) : PodcastProgressApi {
         val lookups = mutableListOf<String>()
         val saves = mutableListOf<Pair<Long, Long>>()
+        val speeds = mutableListOf<Pair<Long, Double>>()
         var failNextLookup = false
+
+        override suspend fun setShowSpeed(subscriptionId: Long, speed: Double) {
+            if (failSpeed) throw IOException("offline")
+            speeds += subscriptionId to speed
+        }
 
         override suspend fun songEpisode(songId: String): PodcastEpisodeView? {
             lookups += songId
@@ -36,6 +46,7 @@ class PodcastProgressTrackerTest {
         var position = 0L
         var duration = 600_000L
         var now = 0L
+        var episodeChanges = 0
         val seeks = mutableListOf<Long>()
         val notEpisodes = mutableSetOf<String>()
 
@@ -49,6 +60,7 @@ class PodcastProgressTrackerTest {
             seekTo = { seeks += it; position = it },
             now = { now },
             notEpisodeSongIds = notEpisodes,
+            onEpisodeChanged = { episodeChanges++ },
         )
     }
 
@@ -57,6 +69,7 @@ class PodcastProgressTrackerTest {
         started: Boolean = true,
         positionMs: Long = 90_000,
         durationSeconds: Long? = 600,
+        playbackSpeed: Double = 1.0,
     ) = PodcastEpisodeView(
         id = id,
         subscriptionId = 1,
@@ -68,6 +81,7 @@ class PodcastProgressTrackerTest {
         positionMs = positionMs,
         discarded = false,
         fetched = true,
+        playbackSpeed = playbackSpeed,
     )
 
     /** Plays for [seconds] at one tick per second, as the engine's progress runnable does. */
@@ -328,6 +342,89 @@ class PodcastProgressTrackerTest {
 
         assertEquals(emptyList<String>(), api.lookups)
         assertEquals(emptyList<Long>(), engine.seeks)
+    }
+
+    @Test
+    fun speedChangeAppliesAtOnceAndSavesTheShowSpeed() = runTest {
+        val api = FakePodcastApi(mapOf("ep" to episode()))
+        val engine = FakeEngine().apply { playing = true }
+        val tracker = engine.tracker(this, api)
+        tracker.onItemChanged("ep")
+        advanceUntilIdle()
+
+        tracker.setPlaybackSpeed(2.0)
+
+        assertEquals(2.0, tracker.current?.playbackSpeed)
+        assertEquals(listOf(1L to 2.0), api.speeds)
+    }
+
+    @Test
+    fun failedSpeedSaveRestoresTheOldSpeedAndThrows() = runTest {
+        val api = FakePodcastApi(mapOf("ep" to episode()), failSpeed = true)
+        val engine = FakeEngine().apply { playing = true }
+        val tracker = engine.tracker(this, api)
+        tracker.onItemChanged("ep")
+        advanceUntilIdle()
+
+        var failed = false
+        try {
+            tracker.setPlaybackSpeed(2.0)
+        } catch (e: IOException) {
+            failed = true
+        }
+
+        assertTrue(failed)
+        assertEquals(1.0, tracker.current?.playbackSpeed)
+    }
+
+    @Test
+    fun changingItemDropsTheEpisodeSpeedUntilTheNewItemIsKnown() = runTest {
+        val api = FakePodcastApi(mapOf("ep" to episode(playbackSpeed = 2.5)))
+        val engine = FakeEngine().apply { playing = true }
+        val tracker = engine.tracker(this, api)
+        tracker.onItemChanged("ep")
+        advanceUntilIdle()
+        assertEquals(2.5, tracker.current?.playbackSpeed)
+        val changesBefore = engine.episodeChanges
+
+        tracker.onItemChanged("music")
+        advanceUntilIdle()
+
+        assertNull(tracker.current)
+        assertTrue(engine.episodeChanges > changesBefore)
+    }
+
+    @Test
+    fun followerHasNoEpisodeSpeed() = runTest {
+        val api = FakePodcastApi(mapOf("ep" to episode(playbackSpeed = 2.5)))
+        val engine = FakeEngine().apply { owner = false; playing = true }
+        val tracker = engine.tracker(this, api)
+
+        tracker.onItemChanged("ep")
+        advanceUntilIdle()
+
+        assertNull(tracker.current)
+    }
+
+    @Test
+    fun positionUnderOneSecondIsNotSaved() = runTest {
+        val api = FakePodcastApi(mapOf("ep" to episode(started = false, positionMs = 0)))
+        val engine = FakeEngine().apply { playing = true }
+        val tracker = engine.tracker(this, api)
+        tracker.onItemChanged("ep")
+        advanceUntilIdle()
+
+        engine.position = 900
+        tracker.onPlayingChanged(false)
+        advanceUntilIdle()
+        assertEquals(emptyList<Pair<Long, Long>>(), api.saves)
+
+        engine.playing = true
+        tracker.onPlayingChanged(true)
+        engine.position = 1_500
+        tracker.onPlayingChanged(false)
+        advanceUntilIdle()
+        assertEquals(listOf(7L to 1_500L), api.saves)
     }
 
     @Test

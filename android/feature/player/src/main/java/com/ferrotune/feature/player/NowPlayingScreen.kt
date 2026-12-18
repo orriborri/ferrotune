@@ -1,7 +1,6 @@
 package com.ferrotune.feature.player
 
 import android.os.Build
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -33,13 +33,11 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,7 +74,6 @@ import com.ferrotune.core.designsystem.components.CoverArt
 import com.ferrotune.core.designsystem.components.FavoriteButton
 import com.ferrotune.core.designsystem.components.LikeButton
 import com.ferrotune.core.designsystem.components.inlineCoverModel
-import com.ferrotune.core.designsystem.theme.LocalDarkTheme
 import com.ferrotune.core.media.TrackInfo
 import kotlin.math.abs
 
@@ -185,17 +182,17 @@ fun NowPlayingScreen(
                             CastRouteButton()
                         }
                         Spacer(Modifier.weight(1f))
-                        // Web shadcn `outline` button: foreground text on an `--input` border and fill.
-                        val input = MaterialTheme.colorScheme.outlineVariant
-                        OutlinedButton(
-                            onClick = { queuePanel.open() },
-                            shape = CircleShape,
-                            border = BorderStroke(1.dp, input),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (LocalDarkTheme.current) input.copy(alpha = 0.3f) else MaterialTheme.colorScheme.background,
-                                contentColor = MaterialTheme.colorScheme.onSurface,
-                            ),
-                        ) {
+                        state.episodeSpeed?.let { speed ->
+                            PlaybackSpeedButton(speed = speed, onSelect = viewModel::setEpisodeSpeed)
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        SleepTimerButton(
+                            timer = state.sleepTimer,
+                            isFollowing = state.isFollowing,
+                            onSet = viewModel::setSleepTimer,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        OutlinePillButton(onClick = { queuePanel.open() }) {
                             Icon(
                                 Icons.AutoMirrored.Filled.QueueMusic,
                                 contentDescription = null,
