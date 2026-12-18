@@ -363,5 +363,8 @@ tasks:
       - 'test-postgres'
       - 'test-integration-postgres'
       - 'client:pre-ci'
+      # CI runs these too. Regenerating API types can break the Android test fixtures, and only
+      # the Android compiler sees it (needs the Android SDK and Gradle).
+      - 'android:test-unit'
     options:
       runInCI: false
