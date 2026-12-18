@@ -72,6 +72,10 @@ data class PlaybackState(
     val sessionOwnerClientId: String? = null,
     /** The owning client's playback while this app follows it (web remote control). */
     val remote: RemotePlayback? = null,
+    /** The show's speed while this device plays an Episode; null otherwise. */
+    val podcastPlaybackSpeed: Double? = null,
+    /** This device's running sleep timer, if any. */
+    val sleepTimer: SleepTimerSpec? = null,
 )
 
 /**

@@ -81,6 +81,7 @@ import com.ferrotune.core.network.generated.PlaylistSharesResponse
 import com.ferrotune.core.network.generated.PlaylistSongsResponse
 import com.ferrotune.core.network.generated.PodcastEpisodeView
 import com.ferrotune.core.network.generated.PodcastEpisodesResponse
+import com.ferrotune.core.network.generated.PodcastSubscriptionInfo
 import com.ferrotune.core.network.generated.PodcastSubscriptionsResponse
 import com.ferrotune.core.network.generated.SavePodcastProgressRequest
 import com.ferrotune.core.network.generated.SetPodcastPlayedRequest
@@ -106,6 +107,7 @@ import com.ferrotune.core.network.generated.StatsResponse
 import com.ferrotune.core.network.generated.TransferPlaylistOwnershipRequest
 import com.ferrotune.core.network.generated.UnmatchEntryRequest
 import com.ferrotune.core.network.generated.UpdatePlaylistRequest
+import com.ferrotune.core.network.generated.UpdatePodcastSubscriptionRequest
 import com.ferrotune.core.network.generated.UpdatePreferencesRequest
 import com.ferrotune.core.network.generated.UpdateSmartPlaylistRequest
 import com.ferrotune.core.network.generated.UserInfo
@@ -194,6 +196,11 @@ open class FakeFerrotuneApi(
     ): PodcastEpisodeView = error("unused")
 
     override suspend fun podcastSongEpisode(songId: String): PodcastEpisodeView = onPodcastSongEpisode(songId)
+
+    override suspend fun updatePodcastSubscription(
+        subscriptionId: Long,
+        request: UpdatePodcastSubscriptionRequest,
+    ): PodcastSubscriptionInfo = error("unused")
 
     override suspend fun login(request: AuthLoginRequest): AuthLoginResponseDto = error("unused")
     var pingResponse = PingResponse(status = "ok", version = "test", pushEnabled = false)

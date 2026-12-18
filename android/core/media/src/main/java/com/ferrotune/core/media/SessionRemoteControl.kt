@@ -45,7 +45,8 @@ class SessionRemoteControl @Inject constructor(
         }
     }
 
-    private companion object {
+    companion object {
+        /** The client name remote commands carry; the service sends its sleep-timer pause with it too. */
         const val CLIENT_NAME = "ferrotune-mobile"
     }
 }

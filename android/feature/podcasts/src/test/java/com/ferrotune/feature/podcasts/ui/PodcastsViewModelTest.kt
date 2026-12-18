@@ -31,6 +31,7 @@ class PodcastsViewModelTest {
     }
 
     private fun subscription(id: Long, paused: Boolean = false) = PodcastSubscriptionInfo(
+        playbackSpeed = 1.0,
         id = id,
         url = "https://feeds.example.test/$id.xml",
         title = "Show $id",

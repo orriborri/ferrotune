@@ -6,6 +6,7 @@ import com.ferrotune.core.network.FerrotuneApiFactory
 import com.ferrotune.core.network.apiCall
 import com.ferrotune.core.network.generated.PodcastEpisodeView
 import com.ferrotune.core.network.generated.SavePodcastProgressRequest
+import com.ferrotune.core.network.generated.UpdatePodcastSubscriptionRequest
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -18,6 +19,8 @@ interface PodcastProgressApi {
     suspend fun songEpisode(songId: String): PodcastEpisodeView?
 
     suspend fun saveProgress(episodeId: Long, positionMs: Long)
+
+    suspend fun setShowSpeed(subscriptionId: Long, speed: Double)
 }
 
 /**
@@ -49,9 +52,18 @@ class PodcastProgressTracker(
     private val now: () -> Long,
     /** Songs known not to be Episodes; the service passes a process-wide set. */
     private val notEpisodeSongIds: MutableSet<String>,
+    /** Called whenever [current] changes: the Episode (or none) for the item, or the owner changed. */
+    private val onEpisodeChanged: () -> Unit,
 ) {
     private var songId: String? = null
     private var episode: PodcastEpisodeView? = null
+        set(value) {
+            field = value
+            onEpisodeChanged()
+        }
+
+    /** The Episode behind the current item, while this device owns playback. */
+    val current: PodcastEpisodeView? get() = episode
     private var lookup: Job? = null
     private var resumedSongId: String? = null
     private var pending: PendingSave? = null
@@ -165,9 +177,28 @@ class PodcastProgressTracker(
         return position >= limit - PLAYED_WINDOW_MS
     }
 
+    /**
+     * Changes the playing Episode's show speed at once. A failed save puts the old
+     * speed back and throws, so the caller can tell the user.
+     */
+    suspend fun setPlaybackSpeed(speed: Double) {
+        val current = episode ?: return
+        episode = current.copy(playbackSpeed = speed)
+        try {
+            api.setShowSpeed(current.subscriptionId, speed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (episode?.id == current.id) episode = current
+            throw e
+        }
+    }
+
     private fun flush() {
         val save = pending ?: return
         pending = null
+        // Under 1 s is a sleep-timer pause at the start of the next track, not listening.
+        if (save.positionMs < MIN_SAVE_MS) return
         lastSaveAtMs = now()
         scope.launch {
             try {
@@ -186,6 +217,7 @@ class PodcastProgressTracker(
     companion object {
         private const val TAG = "PodcastProgress"
         const val SAVE_INTERVAL_MS = 15_000L
+        const val MIN_SAVE_MS = 1_000L
 
         /** The server marks an Episode Played within this many milliseconds of its end. */
         const val PLAYED_WINDOW_MS = 30_000L
@@ -196,16 +228,14 @@ class PodcastProgressTracker(
 }
 
 /**
- * Podcast calls for the playback service, which has no injection graph. Uses the
- * engine's session config, so the token follows refreshes.
+ * Server calls for the playback service, which has no injection graph. Uses the
+ * engine's session config, so the token follows refreshes. Null without a session.
  */
-class ServicePodcastProgressApi(
-    private val session: () -> SessionConfig?,
-) : PodcastProgressApi {
+class ServiceFerrotuneApi(private val session: () -> SessionConfig?) {
     private val factory = FerrotuneApiFactory()
     private var cached: Pair<String, FerrotuneApi>? = null
 
-    private fun api(): FerrotuneApi? {
+    fun api(): FerrotuneApi? {
         val config = session() ?: return null
         val serverUrl = config.serverUrl
         cached?.takeIf { it.first == serverUrl }?.let { return it.second }
@@ -213,6 +243,10 @@ class ServicePodcastProgressApi(
         cached = serverUrl to api
         return api
     }
+}
+
+class ServicePodcastProgressApi(private val server: ServiceFerrotuneApi) : PodcastProgressApi {
+    private fun api(): FerrotuneApi? = server.api()
 
     override suspend fun songEpisode(songId: String): PodcastEpisodeView? {
         val api = api() ?: throw IllegalStateException("No session")
@@ -226,5 +260,10 @@ class ServicePodcastProgressApi(
     override suspend fun saveProgress(episodeId: Long, positionMs: Long) {
         val api = api() ?: return
         apiCall { api.savePodcastProgress(episodeId, SavePodcastProgressRequest(positionMs)) }
+    }
+
+    override suspend fun setShowSpeed(subscriptionId: Long, speed: Double) {
+        val api = api() ?: throw IllegalStateException("No session")
+        apiCall { api.updatePodcastSubscription(subscriptionId, UpdatePodcastSubscriptionRequest(playbackSpeed = speed)) }
     }
 }
