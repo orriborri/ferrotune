@@ -2465,7 +2465,7 @@ fn directory_song_query(
         .filter(entity::user_library_access::Column::UserId.eq(user_id))
         .filter(Song::MarkedForDeletionAt.is_null())
         .filter(sea_orm::sea_query::Expr::cust(
-            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
         ));
 
     if let Some(library_id) = library_id {

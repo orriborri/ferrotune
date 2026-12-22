@@ -263,7 +263,7 @@ pub async fn list_starred_accessible_songs(
         .filter(entity::music_folders::Column::Enabled.eq(true))
         .filter(entity::user_library_access::Column::UserId.eq(user_id))
         .filter(sea_orm::sea_query::Expr::cust(
-            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
         ))
         .order_by_desc(ST::StarredAt)
         .into_tuple()

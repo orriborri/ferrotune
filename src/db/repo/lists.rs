@@ -42,7 +42,6 @@ fn album_select() -> sea_orm::Select<entity::albums::Entity> {
 
 async fn visible_album_ids_for_folder_ids(
     database: &Database,
-    user_id: i64,
     folder_ids: &[i64],
 ) -> Result<Vec<String>> {
     if folder_ids.is_empty() {
@@ -54,7 +53,7 @@ async fn visible_album_ids_for_folder_ids(
         .column(entity::songs::Column::AlbumId)
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
         .filter(sea_orm::sea_query::Expr::cust(
-            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
         ))
         .filter(entity::songs::Column::AlbumId.is_not_null())
         .distinct()
@@ -77,13 +76,13 @@ async fn visible_song_id_query(
         .filter(entity::songs::Column::MarkedForDeletionAt.is_null())
         .filter(entity::songs::Column::MusicFolderId.is_in(folder_ids.iter().copied()))
         .filter(sea_orm::sea_query::Expr::cust(
-            crate::db::repo::podcasts::podcast_song_visible_sql("songs.id", user_id),
+            crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
         )))
 }
 
 pub async fn visible_album_ids_for_user(database: &Database, user_id: i64) -> Result<Vec<String>> {
     let folder_ids = users::get_enabled_accessible_music_folder_ids(database, user_id).await?;
-    visible_album_ids_for_folder_ids(database, user_id, &folder_ids).await
+    visible_album_ids_for_folder_ids(database, &folder_ids).await
 }
 
 pub async fn fetch_albums_by_ids_in_order(
@@ -354,13 +353,7 @@ pub async fn visible_song_ids_for_user(
     from_year: Option<i32>,
     to_year: Option<i32>,
 ) -> Result<Vec<String>> {
-    // Random songs are music-wide: Podcast Library songs never come up.
-    let mut query =
-        visible_song_id_query(database, user_id)
-            .await?
-            .filter(sea_orm::sea_query::Expr::cust(
-                crate::db::repo::podcasts::not_podcast_song_sql("songs.id"),
-            ));
+    let mut query = visible_song_id_query(database, user_id).await?;
 
     if let Some(genre) = genre {
         query = query.filter(entity::songs::Column::Genre.eq(genre));
