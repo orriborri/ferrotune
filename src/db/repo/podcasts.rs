@@ -637,6 +637,33 @@ pub fn podcast_song_visible_sql(song_id: &'static str, user_id: i64) -> String {
     )
 }
 
+/// Whether the album holds Podcast Library songs and nothing else, i.e. it is a show.
+/// Music views do not list a show, and its page reads as missing.
+pub async fn album_is_podcast_only(database: &Database, album_id: &str) -> Result<bool> {
+    podcast_only(database, entity::songs::Column::AlbumId.eq(album_id)).await
+}
+
+/// Whether the artist's songs are all Podcast Library songs, i.e. it is a show's author.
+pub async fn artist_is_podcast_only(database: &Database, artist_id: &str) -> Result<bool> {
+    podcast_only(database, entity::songs::Column::ArtistId.eq(artist_id)).await
+}
+
+async fn podcast_only(database: &Database, scope: sea_orm::sea_query::SimpleExpr) -> Result<bool> {
+    use sea_orm::{sea_query::Expr, PaginatorTrait};
+    let count = |podcast: bool| {
+        let rule = if podcast {
+            format!("NOT ({})", not_podcast_song_sql("songs.id"))
+        } else {
+            not_podcast_song_sql("songs.id")
+        };
+        entity::songs::Entity::find()
+            .filter(scope.clone())
+            .filter(Expr::cust(rule))
+            .count(database.conn())
+    };
+    Ok(count(true).await? > 0 && count(false).await? == 0)
+}
+
 /// SQL condition on a song id expression (e.g. `songs.id`): no Episode points
 /// at the song, i.e. it is not a Podcast Library song. Music-wide features use this.
 pub fn not_podcast_song_sql(song_id: &'static str) -> String {

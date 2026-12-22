@@ -2046,6 +2046,141 @@ fn search_titles(api: &Api, query: &str) -> Vec<String> {
     song_titles(&body["searchResult"], "song")
 }
 
+/// Podcasts stay out of every music view, even for a user who subscribes to the show. Episodes are
+/// reached through the Podcasts section; by id (song, stream) and in queues and playlists the
+/// visibility rule still applies. The fixtures' own music is the control that the views work.
+#[test]
+fn podcast_episodes_never_appear_in_music_views() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    // Index the fixtures' music first, so the views have real music to list beside the podcast.
+    server.scan_library().expect("scan");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "music-views");
+    admin.create_user("listener");
+    let listener = admin.as_user("listener");
+    subscribe_and_check(&listener, &feeds.url("/feed.xml"), "archive", None);
+    let song_one = sql_text(
+        &server,
+        "SELECT song_id FROM podcast_episodes WHERE title = 'Episode One'",
+    )
+    .unwrap();
+    let song_of = |column: &str| {
+        sql_text(
+            &server,
+            &format!(
+                "SELECT COALESCE(CAST({column} AS TEXT), '') FROM songs WHERE id = '{song_one}'"
+            ),
+        )
+        .unwrap_or_default()
+    };
+    let (album, artist, folder, genre) = (
+        song_of("album_id"),
+        song_of("artist_id"),
+        song_of("music_folder_id"),
+        song_of("genre"),
+    );
+    assert!(
+        !album.is_empty() && !artist.is_empty(),
+        "the episode has an album and an artist"
+    );
+    // A star on an episode must not put it in the starred views either.
+    listener.post("star", json!({ "id": [song_one] }));
+
+    let mut views: Vec<String> = [
+        "artists",
+        "indexes",
+        "genres",
+        "starred",
+        "songs/random?size=500",
+        "songs/most-liked",
+        "search?query=Test%20Show",
+        "search?query=Test%20Author",
+        "search?query=Episode",
+        "home",
+        "history",
+        "stats",
+    ]
+    .map(String::from)
+    .to_vec();
+    for kind in [
+        "alphabeticalByName",
+        "alphabeticalByArtist",
+        "newest",
+        "recent",
+        "frequent",
+        "random",
+        "highest",
+        "starred",
+    ] {
+        views.push(format!("albums?type={kind}&size=500"));
+    }
+    views.extend([
+        format!("artists/{artist}"),
+        format!("artists/{artist}/albums"),
+        format!("artists/{artist}/songs"),
+        format!("albums/{album}"),
+        format!("albums/{album}/songs"),
+        format!("songs/{song_one}/similar"),
+        format!("directory?libraryId={folder}"),
+    ]);
+    if !genre.is_empty() {
+        views.push(format!("songs/by-genre?genre={genre}"));
+    }
+
+    let markers = [
+        "Episode One",
+        "Episode Two",
+        "Test Show",
+        "Test Author",
+        &song_one,
+    ];
+    let mut leaks = Vec::new();
+    for api in [&listener, &admin] {
+        for view in &views {
+            let response = api.get(view);
+            let status = response.status();
+            let body = response.text().unwrap();
+            if !(status.is_success() || status == 404) {
+                leaks.push(format!(
+                    "{} {view}: unexpected status {status}: {body}",
+                    api.username
+                ));
+            }
+            for marker in markers {
+                // A path naming the song may be echoed in its own error; that is not a listing.
+                if body.contains(marker) && !(marker == song_one && view.contains(marker)) {
+                    leaks.push(format!(
+                        "{} sees {marker:?} in {view}: {}",
+                        api.username,
+                        &body[..body.len().min(160)]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "podcast episodes show up in music views:\n{}",
+        leaks.join("\n")
+    );
+    // The control: the fixtures' music is there, so a view that shows nothing is not just broken.
+    assert!(listener
+        .get("artists")
+        .text()
+        .unwrap()
+        .contains("Test Artist"));
+    assert!(listener
+        .get("search?query=Test%20Artist")
+        .text()
+        .unwrap()
+        .contains("Test Artist"));
+    // By id the episode is still reachable for the user who Wants it: the Podcasts section plays it so.
+    assert_eq!(listener.get(&format!("songs/{song_one}")).status(), 200);
+    assert_eq!(listener.get(&format!("stream?id={song_one}")).status(), 200);
+    let _ = std::fs::remove_dir_all(&library);
+}
+
 #[test]
 fn a_podcast_song_is_visible_only_to_users_who_want_its_episode() {
     let feeds = spawn_feed_server();
@@ -2075,7 +2210,9 @@ fn a_podcast_song_is_visible_only_to_users_who_want_its_episode() {
     assert_eq!(admin.get(&format!("songs/{song_two}")).status(), 200);
     assert_eq!(admin.get(&format!("songs/{song_one}")).status(), 404);
     assert_eq!(admin.get(&format!("stream?id={song_one}")).status(), 404);
-    assert_eq!(search_titles(&admin, "Episode"), ["Episode Two"]);
+    // Music search never lists an episode, even one the user Wants: episodes are found through
+    // the Podcasts section (see podcast_episodes_never_appear_in_music_views).
+    assert!(search_titles(&admin, "Episode").is_empty());
 
     assert_eq!(listener.get(&format!("songs/{song_one}")).status(), 200);
 
@@ -2085,18 +2222,6 @@ fn a_podcast_song_is_visible_only_to_users_who_want_its_episode() {
         assert_eq!(stranger.get(&format!("stream?id={song}")).status(), 404);
     }
     assert!(search_titles(&stranger, "Episode").is_empty());
-    // The artist and album are found by a user who Wants the episode, so the empty result is real.
-    let control: Value = admin.get("search?query=Test%20Author").json().unwrap();
-    assert!(!control["searchResult"]["artist"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    // Empty lists may be omitted from the response.
-    let found: Value = stranger.get("search?query=Test%20Author").json().unwrap();
-    for key in ["artist", "album"] {
-        let hits = found["searchResult"][key].as_array();
-        assert!(hits.is_none_or(|hits| hits.is_empty()), "{key}: {found}");
-    }
 
     // Fetching One makes it Wanted by Rolling 1, so the admin sees it now.
     let one = episode_id(&admin, rolling, "Episode One");
@@ -2188,7 +2313,8 @@ fn podcast_songs_stay_out_of_random_songs_and_smart_playlists_unless_a_rule_name
 }
 
 #[test]
-fn album_artist_and_playlist_views_hide_a_show_from_users_who_do_not_want_it() {
+fn playlists_and_queues_hide_an_episode_from_users_who_do_not_want_it_and_music_lists_never_show_the_show(
+) {
     let feeds = spawn_feed_server();
     let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
     let admin = admin_api(&server);
@@ -2221,17 +2347,17 @@ fn album_artist_and_playlist_views_hide_a_show_from_users_who_do_not_want_it() {
     let playlist_id = playlist["playlistId"].as_str().unwrap().to_string();
     subscribe_and_check(&admin, &url, "rolling", Some(1));
 
-    // Album and artist lists: the stranger sees no show, the listener does.
+    // Album and artist lists never show the show, to a listener who Wants it or to a stranger.
     let artists_of = |api: &Api| api.get("artists").text().unwrap();
     assert!(!artists_of(&stranger).contains("Test Author"));
-    assert!(artists_of(&listener).contains("Test Author"));
+    assert!(!artists_of(&listener).contains("Test Author"));
     let albums_of = |api: &Api| {
         api.get("albums?type=alphabeticalByName&size=500")
             .text()
             .unwrap()
     };
     assert!(!albums_of(&stranger).contains("Test Show"));
-    assert!(albums_of(&listener).contains("Test Show"));
+    assert!(!albums_of(&listener).contains("Test Show"));
 
     // A queue from the playlist, sorted by plays, does not hand the admin the hidden episode.
     let started: Value = admin

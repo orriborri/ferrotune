@@ -84,6 +84,12 @@ pub async fn get_artist_logic(
     let artist = crate::db::repo::browse::get_artist_by_id(database, artist_id)
         .await?
         .ok_or_else(|| crate::error::Error::NotFound(format!("Artist {} not found", artist_id)))?;
+    if crate::db::repo::podcasts::artist_is_podcast_only(database, artist_id).await? {
+        return Err(crate::error::Error::NotFound(format!(
+            "Artist {} not found",
+            artist_id
+        )));
+    }
 
     // Get starred status and rating for the artist itself
     let artist_ids_vec = vec![artist_id.to_string()];
@@ -113,6 +119,12 @@ pub async fn get_album_logic(
     let album = crate::db::repo::browse::get_album_by_id(database, album_id)
         .await?
         .ok_or_else(|| crate::error::Error::NotFound(format!("Album {} not found", album_id)))?;
+    if crate::db::repo::podcasts::album_is_podcast_only(database, album_id).await? {
+        return Err(crate::error::Error::NotFound(format!(
+            "Album {} not found",
+            album_id
+        )));
+    }
 
     // Get starred status and rating for the album itself
     let album_ids_vec = vec![album_id.to_string()];

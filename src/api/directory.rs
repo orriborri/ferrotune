@@ -412,7 +412,6 @@ async fn get_directory_contents_for_library(
     } else {
         crate::db::repo::browse::page_directory_folders(
             database,
-            user_id,
             library_id,
             &path_prefix,
             DirectoryPageOptions {
@@ -440,7 +439,6 @@ async fn get_directory_contents_for_library(
     } else {
         crate::db::repo::browse::page_directory_songs(
             database,
-            user_id,
             library_id,
             &path_prefix,
             DirectoryPageOptions {
@@ -539,7 +537,6 @@ async fn get_directory_contents_for_library(
             file_count: song_page.total,
             total_size: crate::db::repo::browse::directory_total_size(
                 database,
-                user_id,
                 library_id,
                 &path_prefix,
             )
