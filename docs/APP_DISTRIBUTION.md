@@ -49,6 +49,8 @@ The app release jobs:
 6. Create a prerelease tagged as `app-main-<versionCode>-<shortSha>`.
 7. Keep only the latest app prereleases to avoid release clutter.
 
+The Android APK is required for a release, desktop bundles are not: if a desktop build fails or gets no runner, the release goes out without that bundle.
+
 The Android asset is named like:
 
 ```text
