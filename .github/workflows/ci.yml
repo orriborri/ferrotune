@@ -389,12 +389,13 @@ jobs:
     # `!cancelled()` and explicit results: the implicit success() check also
     # fails when any ancestor job was skipped, which silently stopped
     # publishing once before.
+    # Desktop results are deliberately not required: when no macOS runner is
+    # available, the Android APK and the finished desktop bundles still ship.
     if: >-
       !cancelled() &&
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
       needs.prepare-app-release.result == 'success' &&
-      needs.android-native-release.result == 'success' &&
-      needs.desktop-app.result == 'success'
+      needs.android-native-release.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs:
