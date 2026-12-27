@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -55,6 +56,7 @@ enum class BottomNavDestination(
     SEARCH("Search", Icons.Filled.Search),
     LIBRARY("Library", Icons.Filled.LibraryMusic),
     PLAYLISTS("Playlists", Icons.AutoMirrored.Filled.QueueMusic),
+    PODCASTS("Podcasts", Icons.Filled.Podcasts),
     SETTINGS("Settings", Icons.Filled.Person),
 }
 

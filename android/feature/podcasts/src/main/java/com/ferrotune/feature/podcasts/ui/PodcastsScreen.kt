@@ -36,7 +36,6 @@ private val PODCASTS_ICON_GRADIENT = listOf(Color(0xFF8B5CF6), Color(0xFF5B21B6)
 /** Web Podcasts page: the caller's Subscriptions. Adding shows, OPML and search stay on the web. */
 @Composable
 fun PodcastsScreen(
-    onBack: () -> Unit,
     onOpenPodcast: (Long) -> Unit,
     modifier: Modifier = Modifier,
     viewModel: PodcastsViewModel = hiltViewModel(),
@@ -60,8 +59,6 @@ fun PodcastsScreen(
                         label = "Collection",
                         icon = Icons.Filled.Podcasts,
                         iconGradient = PODCASTS_ICON_GRADIENT,
-                        showBackButton = true,
-                        onBack = onBack,
                     )
                 }
             }

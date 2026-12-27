@@ -327,7 +327,7 @@ private fun FerrotuneAppContent(
                         onOpenStats = { navController.navigate(Routes.STATS) },
                         onOpenReview = { navController.navigate(Routes.REVIEW) },
                         onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) },
-                        onOpenPodcasts = { navController.navigate(Routes.PODCASTS) },
+                        onOpenPodcasts = { navController.navigateTopLevel(Routes.PODCASTS) },
                         accountMenuExtra = { PlaybackClientsMenuSection() },
                     )
                 }
@@ -432,7 +432,6 @@ private fun FerrotuneAppContent(
                 }
                 screen(Routes.PODCASTS) {
                     PodcastsScreen(
-                        onBack = { navController.popBackStack() },
                         onOpenPodcast = { navController.navigate(Routes.podcast(it)) },
                     )
                 }
@@ -553,6 +552,7 @@ private val BottomNavDestination.route: String
         BottomNavDestination.SEARCH -> Routes.SEARCH
         BottomNavDestination.LIBRARY -> Routes.LIBRARY
         BottomNavDestination.PLAYLISTS -> Routes.PLAYLISTS
+        BottomNavDestination.PODCASTS -> Routes.PODCASTS
         BottomNavDestination.SETTINGS -> Routes.SETTINGS
     }
 
@@ -574,6 +574,10 @@ private fun String?.bottomNavDestination(): BottomNavDestination? = when (this) 
     Routes.SMART_PLAYLIST,
     Routes.SMART_PLAYLIST_EDITOR,
     -> BottomNavDestination.PLAYLISTS
+
+    Routes.PODCASTS,
+    Routes.PODCAST,
+    -> BottomNavDestination.PODCASTS
 
     Routes.SETTINGS,
     Routes.HOME_LAYOUT_SETTINGS,
