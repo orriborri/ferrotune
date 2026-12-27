@@ -132,6 +132,12 @@ pub async fn scan_library(
     .await
 }
 
+/// Whether a file is really gone, as opposed to its music folder being unreadable
+/// (unmounted or unreachable), which also makes `Path::exists` return false.
+fn confirmed_missing(base_path: &Path, path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false)) && std::fs::read_dir(base_path).is_ok()
+}
+
 /// Scan specific files rather than walking entire directories.
 /// This is optimized for the file watcher use case where we know exactly
 /// which files have changed. Skips directory enumeration and only processes
@@ -245,6 +251,12 @@ pub async fn scan_specific_files(
                     errors += 1;
                 }
             }
+        } else if !confirmed_missing(&base_path, &path) {
+            tracing::warn!(
+                "Keeping {}: cannot tell whether it was deleted, music folder '{}' may be unavailable",
+                relative_path,
+                folder.path
+            );
         } else {
             // File was deleted - remove from database
             let removed_row = crate::db::repo::scanner::delete_song_by_path(
@@ -330,6 +342,9 @@ pub async fn scan_library_with_progress(
 
     // Collect all files to scan: (folder_id, base_path, absolute_path)
     let mut files_to_scan: Vec<(i64, PathBuf, PathBuf)> = Vec::new();
+    // Paths per folder that could not be read. Songs under them are unknown, not missing.
+    let mut unreadable_paths: std::collections::HashMap<i64, Vec<PathBuf>> =
+        std::collections::HashMap::new();
 
     for folder in &folders {
         // Check for cancellation
@@ -369,6 +384,7 @@ pub async fn scan_library_with_progress(
                 )
                 .await;
             }
+            unreadable_paths.insert(folder.id, vec![base_path]);
             continue; // Skip this folder but continue with others
         }
 
@@ -386,6 +402,7 @@ pub async fn scan_library_with_progress(
                 )
                 .await;
             }
+            unreadable_paths.insert(folder.id, vec![base_path]);
             continue;
         }
 
@@ -407,6 +424,7 @@ pub async fn scan_library_with_progress(
                 )
                 .await;
             }
+            unreadable_paths.insert(folder.id, vec![base_path]);
             continue;
         }
 
@@ -424,14 +442,27 @@ pub async fn scan_library_with_progress(
 
             let entry = match entry {
                 Ok(e) => e,
-                Err(_) => continue,
+                Err(e) => {
+                    let path = e.path().unwrap_or(&base_path).to_path_buf();
+                    let message = format!("Cannot read '{}': {}", path.display(), e);
+                    tracing::warn!("{}", message);
+                    if let Some(ref state) = scan_state {
+                        state.log("WARN", message).await;
+                    }
+                    unreadable_paths.entry(folder.id).or_default().push(path);
+                    continue;
+                }
             };
             let path = entry.path();
 
             // Skip directories
             let file_type = match entry.file_type().await {
                 Ok(ft) => ft,
-                Err(_) => continue,
+                Err(e) => {
+                    tracing::warn!("Cannot read '{}': {}", path.display(), e);
+                    unreadable_paths.entry(folder.id).or_default().push(path);
+                    continue;
+                }
             };
             if !file_type.is_file() {
                 continue;
@@ -476,6 +507,29 @@ pub async fn scan_library_with_progress(
                 .await;
             state.broadcast().await;
         }
+
+        // The folder itself failed during the walk (e.g. the mount went away).
+        if unreadable_paths
+            .get(&folder.id)
+            .is_some_and(|paths| paths.contains(&base_path))
+        {
+            let error_msg = format!(
+                "Music folder '{}' became unreadable during the scan. Is the volume mounted?",
+                folder.path
+            );
+            tracing::error!("{}", error_msg);
+            if let Some(ref state) = scan_state {
+                state.log("ERROR", &error_msg).await;
+            }
+            if !opts.dry_run {
+                let _ = crate::api::music_folders::update_folder_scan_error(
+                    &runtime_database,
+                    folder.id,
+                    &error_msg,
+                )
+                .await;
+            }
+        }
         tracing::info!(
             "Enumerated {} files in folder: {}",
             folder_file_count,
@@ -517,6 +571,19 @@ pub async fn scan_library_with_progress(
     let mut all_missing_files: Vec<FolderMissingFiles> = Vec::new();
 
     for folder in &folders {
+        let unreadable = unreadable_paths
+            .get(&folder.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // Leave an unreadable folder as it was: its songs are not missing, and the
+        // error recorded during enumeration must stay.
+        if unreadable
+            .iter()
+            .any(|path| path == Path::new(&folder.path))
+        {
+            continue;
+        }
+
         let files: &[(PathBuf, PathBuf)] = files_by_folder
             .get(&folder.id)
             .map(Vec::as_slice)
@@ -579,7 +646,18 @@ pub async fn scan_library_with_progress(
         }
 
         // Collect missing files info and propagate error if scan failed
-        let missing_files = folder_result?;
+        let mut missing_files = folder_result?;
+        let kept = missing_files.keep_songs_under(unreadable);
+        if kept > 0 {
+            let message = format!(
+                "Kept {} songs in unreadable parts of folder: {}",
+                kept, folder.name
+            );
+            tracing::warn!("{}", message);
+            if let Some(ref state) = scan_state {
+                state.log("WARN", message).await;
+            }
+        }
         if !missing_files.missing_files.is_empty() {
             all_missing_files.push(missing_files);
         }
@@ -676,6 +754,19 @@ struct FolderMissingFiles {
     folder_path: PathBuf,
     /// Map of relative file_path -> song_id for files not found during scan
     missing_files: std::collections::HashMap<String, String>,
+}
+
+impl FolderMissingFiles {
+    /// Stop treating songs under the given absolute paths as missing. Returns how many.
+    fn keep_songs_under(&mut self, unreadable: &[PathBuf]) -> usize {
+        let before = self.missing_files.len();
+        let folder_path = &self.folder_path;
+        self.missing_files.retain(|relative_path, _| {
+            let path = folder_path.join(relative_path);
+            !unreadable.iter().any(|root| path.starts_with(root))
+        });
+        before - self.missing_files.len()
+    }
 }
 
 /// Scan a folder using pre-collected file paths.
