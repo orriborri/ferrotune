@@ -250,7 +250,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
       - name: Deploy to homelab
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        # Forks have no dispatch token, and the target is the upstream homelab.
+        if: github.repository_owner == 'FruitieX' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
         with:
           token: ${{ secrets.HOMELAB_DISPATCH_TOKEN }}
