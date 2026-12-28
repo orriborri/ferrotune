@@ -115,6 +115,7 @@ fun SettingsScreen(
     val playback by viewModel.playbackSettings.collectAsStateWithLifecycle()
     val applySearchTerms by viewModel.applySearchTermsToQueue.collectAsStateWithLifecycle()
     val downloads by viewModel.downloadSettings.collectAsStateWithLifecycle()
+    val podcastEpisodes by viewModel.podcastEpisodesPerShow.collectAsStateWithLifecycle()
     val accent by viewModel.accent.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val stats by viewModel.libraryStats.collectAsStateWithLifecycle()
@@ -385,6 +386,19 @@ fun SettingsScreen(
                         checked = downloads.wifiOnly,
                         onCheckedChange = viewModel::setDownloadWifiOnly,
                     )
+                    ChoiceRow(
+                        label = "Podcast episodes to download automatically",
+                        options = PODCAST_EPISODES_PER_SHOW,
+                        selected = podcastEpisodes,
+                        optionLabel = { if (it == 0) "Off" else "$it" },
+                        onSelect = viewModel::setPodcastEpisodesPerShow,
+                    )
+                    Text(
+                        "Keeps the newest unplayed episodes of each show on this device. New ones " +
+                            "download when you open the app, and played ones are removed.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     NavigationRow(
                         title = "Downloaded music",
                         subtitle = "Manage downloads and free up space",
@@ -575,6 +589,9 @@ private fun AccentPicker(
 private fun Double.format(decimals: Int): String = "%.${decimals}f".format(this)
 
 @OptIn(ExperimentalLayoutApi::class)
+/** Choices for automatic podcast downloads, per show; 0 is off. */
+private val PODCAST_EPISODES_PER_SHOW = listOf(0, 1, 3, 5, 10)
+
 @Composable
 private fun <T> ChoiceRow(
     label: String,

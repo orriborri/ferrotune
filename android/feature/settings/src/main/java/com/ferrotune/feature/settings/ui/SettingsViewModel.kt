@@ -3,6 +3,7 @@ package com.ferrotune.feature.settings.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ferrotune.core.actions.UserMessages
+import com.ferrotune.core.datastore.PodcastAutoDownloadStore
 import com.ferrotune.core.datastore.ThemeModeStore
 import com.ferrotune.core.designsystem.theme.OklchColor
 import com.ferrotune.core.media.PlaybackSettings
@@ -38,6 +39,7 @@ class SettingsViewModel @Inject constructor(
     private val accentSettingsRepository: AccentSettingsRepository,
     private val serverPreferences: ServerPreferences,
     private val themeModeStore: ThemeModeStore,
+    private val podcastAutoDownloadStore: PodcastAutoDownloadStore,
     private val apiProvider: FerrotuneApiProvider,
     private val messages: UserMessages,
     connectivity: ConnectivityMonitor,
@@ -49,6 +51,8 @@ class SettingsViewModel @Inject constructor(
     val accent: StateFlow<AccentState> = accentSettingsRepository.state
     val themeMode: StateFlow<ThemeMode> = themeModeStore.themeMode
         .stateIn(viewModelScope, SharingStarted.Eagerly, ThemeMode.DEFAULT)
+    val podcastEpisodesPerShow: StateFlow<Int> = podcastAutoDownloadStore.episodesPerShow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val isOnline: StateFlow<Boolean> = connectivity.isOnline
 
     private val _libraryStats = MutableStateFlow(LibraryStatsState())
@@ -132,6 +136,10 @@ class SettingsViewModel @Inject constructor(
 
     fun setDownloadWifiOnly(wifiOnly: Boolean) {
         save(DOWNLOAD_FAILURE) { downloadSettingsRepository.setWifiOnly(wifiOnly) }
+    }
+
+    fun setPodcastEpisodesPerShow(count: Int) {
+        save(DOWNLOAD_FAILURE) { podcastAutoDownloadStore.setEpisodesPerShow(count) }
     }
 
     /** Writes roll back on failure, so the controls snap back and a message explains why. */

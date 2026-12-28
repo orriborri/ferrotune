@@ -80,6 +80,9 @@ class DownloadRepository @Inject constructor(
         .map { containers -> containers.mapTo(mutableSetOf()) { it.containerId } }
         .stateIn(scope, SharingStarted.Eagerly, emptySet())
 
+    /** Read from storage; [downloadedSongIds] is still empty right after launch. */
+    suspend fun savedSongIds(): Set<String> = dao.songsOnce().mapTo(mutableSetOf()) { it.songId }
+
     init {
         engine.initialize()
         // Pending downloads resume on start and need the account's server and token.

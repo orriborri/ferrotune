@@ -1,6 +1,7 @@
 package com.ferrotune.feature.podcasts.data
 
 import com.ferrotune.feature.downloads.data.DownloadRepository
+import com.ferrotune.feature.downloads.data.DownloadStatus
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -13,6 +14,11 @@ import kotlinx.coroutines.flow.StateFlow
 interface EpisodeDownloads {
     val downloadedSongIds: StateFlow<Set<String>>
 
+    /** Read from storage; [downloadedSongIds] is still empty right after launch. */
+    suspend fun savedSongIds(): Set<String>
+
+    fun hasFailed(songId: String): Boolean
+
     suspend fun enqueueSong(songId: String)
 
     /** Removes the offline copy and cancels a queued download of the song. */
@@ -24,6 +30,11 @@ class DownloadsEpisodeDownloads @Inject constructor(
     private val downloads: DownloadRepository,
 ) : EpisodeDownloads {
     override val downloadedSongIds: StateFlow<Set<String>> get() = downloads.downloadedSongIds
+
+    override suspend fun savedSongIds(): Set<String> = downloads.savedSongIds()
+
+    override fun hasFailed(songId: String): Boolean =
+        downloads.states.value[songId]?.status == DownloadStatus.FAILED
 
     override suspend fun enqueueSong(songId: String) = downloads.enqueueSong(songId)
 

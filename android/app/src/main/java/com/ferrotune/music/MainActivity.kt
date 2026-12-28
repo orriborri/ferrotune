@@ -11,12 +11,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.ferrotune.core.media.PlaybackNotificationIntent
+import com.ferrotune.feature.podcasts.data.PodcastAutoDownloader
 import com.ferrotune.music.navigation.FerrotuneApp
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
+import kotlinx.coroutines.launch
 
 @AndroidEntryPoint
 class MainActivity : FragmentActivity() {
+
+    @Inject
+    lateinit var podcastAutoDownloader: PodcastAutoDownloader
 
     private val openNowPlaying = mutableStateOf(false)
 
@@ -33,6 +42,10 @@ class MainActivity : FragmentActivity() {
                 openNowPlaying = openNowPlaying.value,
                 onOpenNowPlayingHandled = { openNowPlaying.value = false },
             )
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) { podcastAutoDownloader.runWhileVisible() }
         }
 
         requestNotificationPermissionIfNeeded()

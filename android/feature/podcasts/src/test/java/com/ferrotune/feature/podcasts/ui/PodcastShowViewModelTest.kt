@@ -25,6 +25,10 @@ private class FakeEpisodeDownloads(downloaded: Set<String> = emptySet()) : Episo
     val enqueued = mutableListOf<String>()
     val removed = mutableListOf<String>()
 
+    override suspend fun savedSongIds(): Set<String> = downloadedSongIds.value
+
+    override fun hasFailed(songId: String): Boolean = false
+
     override suspend fun enqueueSong(songId: String) {
         enqueued += songId
     }

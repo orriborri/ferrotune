@@ -24,6 +24,10 @@ class PodcastRepository @Inject constructor(
     fun episodes(subscriptionId: Long, includeDiscarded: Boolean) =
         PodcastEpisodesPagingSource(apiProvider, subscriptionId, includeDiscarded)
 
+    /** The newest [count] Episodes that are not Discarded. */
+    suspend fun newestEpisodes(subscriptionId: Long, count: Int): List<PodcastEpisodeView> =
+        apiCall { apiProvider.requireApi().podcastEpisodes(subscriptionId, count, 0, false) }.episodes
+
     /** Downloads the Episode for the caller unless a copy exists; returns it with its song. */
     suspend fun fetch(episodeId: Long): PodcastEpisodeView =
         apiCall { apiProvider.requireApi().fetchPodcastEpisode(episodeId) }

@@ -2,6 +2,7 @@ package com.ferrotune.feature.settings.ui
 
 import com.ferrotune.core.actions.UserMessage
 import com.ferrotune.core.actions.UserMessages
+import com.ferrotune.core.datastore.PodcastAutoDownloadStore
 import com.ferrotune.core.datastore.ThemeModeStore
 import com.ferrotune.core.media.DownloadEngine
 import com.ferrotune.core.media.DownloadInfo
@@ -115,6 +116,18 @@ class SettingsViewModelTest {
         }
     }
 
+    private class FakePodcastAutoDownloadStore : PodcastAutoDownloadStore {
+        override val episodesPerShow = MutableStateFlow(0)
+
+        override suspend fun setEpisodesPerShow(count: Int) {
+            episodesPerShow.value = count
+        }
+
+        override suspend fun autoSongIds(accountId: String): Set<String> = emptySet()
+
+        override suspend fun setAutoSongIds(accountId: String, songIds: Set<String>) = Unit
+    }
+
     private class Harness(api: FakeSettingsApi = FakeSettingsApi(), online: Boolean = true) {
         val api = api
         val applier = FakeSettingsApplier()
@@ -137,10 +150,21 @@ class SettingsViewModelTest {
             AccentSettingsRepository(preferences),
             preferences,
             themeModeStore,
+            FakePodcastAutoDownloadStore(),
             provider,
             messages,
             connectivity,
         )
+    }
+
+    @Test
+    fun `automatic podcast downloads are off until chosen`() = runTest {
+        val viewModel = Harness().viewModel
+
+        assertEquals(0, viewModel.podcastEpisodesPerShow.value)
+        viewModel.setPodcastEpisodesPerShow(5)
+
+        assertEquals(5, viewModel.podcastEpisodesPerShow.value)
     }
 
     @Test
