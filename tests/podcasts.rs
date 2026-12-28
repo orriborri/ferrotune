@@ -29,7 +29,8 @@ type RequestHead = (String, Vec<(String, String)>);
 
 /// A local HTTP server for feeds and the podcast directories. Serves published
 /// feeds, redirects, JSON responses, `.mp3` paths (the `simple.mp3` fixture),
-/// `/huge` (over the feed size cap) and 404s for anything else.
+/// `/huge` (over the feed size cap), `/stuck.mp3` (a download that never ends)
+/// and 404s for anything else.
 struct FeedServer {
     base: String,
     routes: Arc<Mutex<Routes>>,
@@ -60,6 +61,14 @@ impl FeedServer {
             .unwrap()
             .json
             .insert(path.to_string(), body.to_string());
+    }
+
+    fn was_asked_for(&self, path: &str) -> bool {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(seen, _)| seen == path)
     }
 
     /// The headers of the latest request for `path` (with query), by lowercase name.
@@ -150,6 +159,7 @@ fn spawn_feed_server() -> FeedServer {
     let audio = std::fs::read(common::fixtures_dir().join("music/simple.mp3")).unwrap();
     let huge = vec![b'x'; 21 * 1024 * 1024];
     std::thread::spawn(move || {
+        let mut stuck = Vec::new();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(&stream);
@@ -170,6 +180,14 @@ fn spawn_feed_server() -> FeedServer {
                 .lock()
                 .unwrap()
                 .push((path.clone(), request_headers));
+            if path == "/stuck.mp3" {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 1000000\r\n\r\n"
+                );
+                stuck.push(stream);
+                continue;
+            }
             let (status, headers, content_type, body): (&str, String, &str, Vec<u8>) = {
                 let routes = routes.lock().unwrap();
                 if let Some((status, to)) = routes.redirects.get(&path) {
@@ -1838,6 +1856,36 @@ fn fetch_downloads_an_older_episode_and_keeps_it_through_a_check() {
     check_now(&admin, rolling);
     assert_eq!(audio_file_count(&library.join("Test Show")), 2);
     assert!(episode_titled(&episodes_of(&admin, rolling), "Episode One")["songId"].is_string());
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn fetch_does_not_wait_for_the_shows_other_downloads() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "fetch-first");
+    let episodes = [("Stuck", 2, "/stuck.mp3"), ("Tapped", 1, "/tapped.mp3")];
+    feeds.publish("/busy.xml", show_xml(&feeds.base, "Busy", &episodes, None));
+    let created: Value = admin
+        .post(
+            "podcasts/subscriptions",
+            json!({ "url": feeds.url("/busy.xml"), "retention": "rolling", "rollingCount": 1 }),
+        )
+        .json()
+        .unwrap();
+    let subscription = created["id"].as_i64().unwrap();
+    // The background sync is now busy with the newest episode, and stays so.
+    eventually(|| feeds.was_asked_for("/stuck.mp3"));
+
+    let tapped = episode_id(&admin, subscription, "Tapped");
+    let started = std::time::Instant::now();
+    let fetched: Value = admin
+        .post(&format!("podcasts/episodes/{tapped}/fetch"), json!({}))
+        .json()
+        .unwrap();
+    assert!(fetched["songId"].is_string(), "{fetched}");
+    assert!(started.elapsed() < Duration::from_secs(20));
     let _ = std::fs::remove_dir_all(&library);
 }
 
