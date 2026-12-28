@@ -871,7 +871,33 @@ pub fn update_tags(
     delete: &[String],
     cover_art: CoverArtAction,
 ) -> Result<Vec<TagChange>, TagIoError> {
-    let mut file = NativeFile::open(path, edit_options())?;
+    let file = NativeFile::open(path, edit_options())?;
+    apply_update(file, path, set, delete, cover_art)
+}
+
+/// Like [`update_tags`], for a file whose name does not say its type yet: it is
+/// read as an `ext` file instead of guessing from its content. Blocking.
+pub fn update_tags_as(
+    path: &Path,
+    ext: &str,
+    set: &[TagEntry],
+    delete: &[String],
+    cover_art: CoverArtAction,
+) -> Result<Vec<TagChange>, TagIoError> {
+    let file = match FileType::from_ext(ext) {
+        Some(file_type) => NativeFile::open_as(path, file_type, edit_options())?,
+        None => NativeFile::open(path, edit_options())?,
+    };
+    apply_update(file, path, set, delete, cover_art)
+}
+
+fn apply_update(
+    mut file: NativeFile,
+    path: &Path,
+    set: &[TagEntry],
+    delete: &[String],
+    cover_art: CoverArtAction,
+) -> Result<Vec<TagChange>, TagIoError> {
     let mut changes = Vec::new();
 
     if let Some(change) = file

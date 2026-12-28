@@ -22,6 +22,8 @@ struct Routes {
     redirects: HashMap<String, (&'static str, String)>,
     /// JSON bodies, by path and query as the request line has them.
     json: HashMap<String, String>,
+    /// Audio bodies, by path; served as `audio/mpeg`.
+    audio: HashMap<String, Vec<u8>>,
 }
 
 /// A request's path (with query) and its headers.
@@ -213,6 +215,8 @@ fn spawn_feed_server() -> FeedServer {
                     )
                 } else if path == "/huge" {
                     ("200 OK", String::new(), "application/rss+xml", huge.clone())
+                } else if let Some(audio) = routes.audio.get(&path) {
+                    ("200 OK", String::new(), "audio/mpeg", audio.clone())
                 } else if path.ends_with(".mp3") {
                     ("200 OK", String::new(), "audio/mpeg", audio.clone())
                 } else {
@@ -1991,6 +1995,50 @@ fn a_failed_download_is_a_bad_gateway_naming_the_failure() {
     assert_eq!(response.status(), 502);
     let body = response.text().unwrap();
     assert!(body.contains("Download failed"), "{body}");
+    // The reason is there, without the enclosure's path, which can hold a token.
+    assert!(body.contains("404"), "{body}");
+    assert!(!body.contains("/gone"), "{body}");
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+/// Hosts serve MP3s that start with padding or mid-frame, and files whose
+/// extension names another format. All of them play, so all must be kept.
+#[test]
+fn odd_audio_files_are_downloaded_and_indexed() {
+    let feeds = spawn_feed_server();
+    let server = TestServer::with_config(TestServerConfig::default()).expect("server starts");
+    let admin = admin_api(&server);
+    let library = podcast_library(&admin, "odd-audio");
+    let mp3 = std::fs::read(common::fixtures_dir().join("music/simple.mp3")).unwrap();
+    let size = mp3[6..10]
+        .iter()
+        .fold(0, |size, byte| size << 7 | usize::from(*byte));
+    assert!(mp3.starts_with(b"ID3"));
+    let (tag, frames) = mp3.split_at(10 + size);
+    let samples = [
+        ("Padded", "/padded.mp3", [&[0; 2000], frames].concat()),
+        ("Gap", "/gap.mp3", [tag, &[0; 4000], frames].concat()),
+        ("Midframe", "/midframe.mp3", frames[150..].to_vec()),
+        ("Doubletag", "/doubletag.mp3", [tag, &mp3].concat()),
+        ("Misnamed", "/misnamed.m4a", mp3.clone()),
+    ];
+    for (title, path, audio) in samples {
+        let route = format!("/{title}.xml");
+        let xml = show_xml(&feeds.base, title, &[(title, 1, path)], None);
+        feeds.publish(&route, xml);
+        let audio = (path.to_string(), audio);
+        feeds.routes.lock().unwrap().audio.extend([audio]);
+        let id = subscribe_and_check(&admin, &feeds.url(&route), "rolling", Some(1));
+        let subscription = check_now(&admin, id);
+        assert!(subscription["lastError"].is_null(), "{subscription}");
+        let episodes = episodes_of(&admin, id);
+        let song = episode_titled(&episodes, title)["songId"]
+            .as_str()
+            .expect("downloaded");
+        let stream = admin.get(&format!("stream?id={song}"));
+        assert_eq!(stream.status(), 200, "{title}");
+    }
+    assert!(library.join("Misnamed/2025-12-01 Misnamed.mp3").exists());
     let _ = std::fs::remove_dir_all(&library);
 }
 

@@ -18,7 +18,7 @@ use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
 use ts_rs::TS;
 
-use crate::api::common::tag_io::{update_tags, CoverArtAction};
+use crate::api::common::tag_io::{update_tags_as, CoverArtAction};
 use crate::api::tags::TagEntry;
 use crate::config::PodcastConfig;
 use crate::db::repo::podcasts::{
@@ -409,6 +409,42 @@ fn audio_extension(url: &str, mime: Option<&str>) -> Option<&'static str> {
         Some("audio/opus") => Some("opus"),
         _ => None,
     })
+}
+
+/// Bytes read before the file is named: enough for `content_extension`.
+const HEAD_BYTES: usize = 64;
+
+/// The extension the content calls for when it clearly differs from the
+/// `declared` one, which hosts get wrong; the scanner reads files by extension.
+fn content_extension(head: &[u8], declared: &'static str) -> &'static str {
+    let contains = |needle: &[u8]| head.windows(needle.len()).any(|window| window == needle);
+    if head.get(4..8) == Some(b"ftyp") {
+        return if declared == "mp4" { "mp4" } else { "m4a" };
+    }
+    if head.starts_with(b"fLaC") {
+        return "flac";
+    }
+    if head.starts_with(b"OggS") {
+        return if contains(b"OpusHead") {
+            "opus"
+        } else if contains(b"vorbis") {
+            "ogg"
+        } else {
+            declared
+        };
+    }
+    // MP3 and AAC have no reliable magic, so they only replace a container
+    // extension whose own magic is missing.
+    if matches!(declared, "mp3" | "aac") {
+        return declared;
+    }
+    match head {
+        [b'I', b'D', b'3', ..] => "mp3",
+        // A frame sync; the layer bits are 00 for AAC only.
+        [0xFF, second, ..] if second & 0xF6 == 0xF0 => "aac",
+        [0xFF, second, ..] if second & 0xE0 == 0xE0 && second & 0x06 != 0 => "mp3",
+        _ => declared,
+    }
 }
 
 pub fn http_client() -> reqwest::Client {
@@ -1180,10 +1216,25 @@ async fn download_episode(
         });
     let ext = audio_extension(&episode.audio_url, mime.as_deref())
         .ok_or_else(|| format!("Unsupported audio for {}", episode.audio_url))?;
+    let mut head = Vec::new();
+    while head.len() < HEAD_BYTES {
+        let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("Download failed: {e}"))?
+        else {
+            break;
+        };
+        head.extend_from_slice(&chunk);
+    }
+    let ext = content_extension(&head[..head.len().min(HEAD_BYTES)], ext);
 
     let (path, partial, mut file) = create_unused_file(&show_dir, &stem, ext).await?;
     let mut indexed = false;
     let result = async {
+        file.write_all(&head)
+            .await
+            .map_err(|e| format!("Failed to write {}: {e}", partial.display()))?;
         while let Some(chunk) = response
             .chunk()
             .await
@@ -1213,12 +1264,15 @@ async fn download_episode(
             ));
         }
         let tag_path = partial.clone();
-        tokio::task::spawn_blocking(move || {
-            update_tags(&tag_path, &tags, &[], CoverArtAction::Keep)
+        let tagged = tokio::task::spawn_blocking(move || {
+            update_tags_as(&tag_path, ext, &tags, &[], CoverArtAction::Keep)
         })
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Failed to tag episode: {e}"))?;
+        .map_err(|e| e.to_string())?;
+        if let Err(error) = tagged {
+            // Tags are a nicety, and a failed write leaves the file as it was: keep the episode.
+            tracing::warn!("Keeping podcast episode {} untagged: {error}", episode.id);
+        }
 
         tokio::fs::rename(&partial, &path)
             .await

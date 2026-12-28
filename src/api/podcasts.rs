@@ -843,9 +843,9 @@ pub async fn fetch_episode(
             .await?
             .is_some_and(|episode| episode.song_id.is_none());
         if still_missing {
-            // The detail can name other Episodes or server paths, so it stays in the log.
             tracing::warn!("Podcast episode {} download failed: {failure}", episode.id);
-            return Err(Error::BadGateway("Download failed".to_string()).into());
+            // Subscribers can read the same text as the subscription's last error.
+            return Err(Error::BadGateway(format!("Download failed: {failure}")).into());
         }
     }
     Ok(Json(
