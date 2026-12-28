@@ -829,11 +829,15 @@ pub async fn fetch_episode(
         // A copy exists, so there is nothing to wait for.
         crate::podcasts::spawn_reconcile(database.clone(), episode.feed_id);
     } else {
-        let http = crate::podcasts::http_client();
-        let failure = match crate::podcasts::reconcile_feed(database, &http, episode.feed_id).await
-        {
-            Ok(()) => "the Episode was not stored".to_string(),
-            Err(error) => error,
+        // A task of its own, so the download finishes even if the client stops waiting.
+        let download = tokio::spawn({
+            let database = database.clone();
+            async move { crate::podcasts::fetch_now(&database, episode.id).await }
+        });
+        let failure = match download.await {
+            Ok(Ok(())) => "the Episode was not stored".to_string(),
+            Ok(Err(error)) => crate::podcasts::redact_urls(&error),
+            Err(error) => error.to_string(),
         };
         let still_missing = podcasts::find_episode_by_id(database, episode.id)
             .await?

@@ -528,6 +528,28 @@ fn try_lock_feed(feed_id: i64) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     feed_lock(feed_id).try_lock_owned().ok()
 }
 
+/// One download per Episode at a time. A fetch takes only this lock, not the feed
+/// lock, so it need not wait for the Feed's other downloads. An entry goes with
+/// its last holder.
+static EPISODE_LOCKS: LazyLock<Mutex<HashMap<i64, std::sync::Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+async fn lock_episode(episode_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = EPISODE_LOCKS.lock().expect("episode lock map");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        match locks.get(&episode_id).and_then(std::sync::Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(episode_id, Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
+}
+
 fn is_web_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
@@ -1024,13 +1046,7 @@ pub async fn reconcile_feed(
         return Ok(());
     }
 
-    let folder_id = crate::api::server_config::podcast_library_folder(database)
-        .await
-        .ok_or("The Podcast Library isn't chosen")?;
-    let folder = scanner::get_enabled_music_folder(database, folder_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("The Podcast Library folder is missing")?;
+    let folder = library_folder(database).await?;
 
     let mut first_error = None;
     for episode in removals {
@@ -1046,7 +1062,7 @@ pub async fn reconcile_feed(
         }
     }
     for episode in downloads {
-        if let Err(error) = download_episode(database, http, &folder, &feed, episode).await {
+        if let Err(error) = download_if_missing(database, http, &folder, &feed, episode.id).await {
             tracing::warn!(
                 "Podcast episode {} (id {}) failed: {}",
                 episode.title,
@@ -1057,6 +1073,52 @@ pub async fn reconcile_feed(
         }
     }
     first_error.map_or(Ok(()), Err)
+}
+
+async fn library_folder(database: &Database) -> Result<crate::db::models::MusicFolder, String> {
+    let folder_id = crate::api::server_config::podcast_library_folder(database)
+        .await
+        .ok_or("The Podcast Library isn't chosen")?;
+    scanner::get_enabled_music_folder(database, folder_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "The Podcast Library folder is missing".to_string())
+}
+
+/// Downloads one Episode now, ahead of whatever else its Feed is downloading.
+/// The caller must have made it Wanted first, or the next reconcile deletes it.
+pub async fn fetch_now(database: &Database, episode_id: i64) -> Result<(), String> {
+    let episode = podcasts::find_episode_by_id(database, episode_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("The Episode is gone")?;
+    let feed = podcasts::find_feed_by_id(database, episode.feed_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("The Feed is gone")?;
+    let folder = library_folder(database).await?;
+    download_if_missing(database, &http_client(), &folder, &feed, episode_id).await
+}
+
+/// Downloads the Episode unless someone else has since: a fetch and a reconcile
+/// can both be after it.
+async fn download_if_missing(
+    database: &Database,
+    http: &reqwest::Client,
+    folder: &crate::db::models::MusicFolder,
+    feed: &PodcastFeed,
+    episode_id: i64,
+) -> Result<(), String> {
+    let _guard = lock_episode(episode_id).await;
+    match podcasts::find_episode_by_id(database, episode_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Some(episode) if episode.song_id.is_none() => {
+            download_episode(database, http, folder, feed, &episode).await
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Stores which Episodes each subscriber of the Feed Wants, and returns the
