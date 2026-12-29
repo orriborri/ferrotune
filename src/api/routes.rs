@@ -145,6 +145,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/podcasts/subscriptions/{id}/episodes",
             get(podcasts::list_episodes),
         )
+        .route("/podcasts/new-episodes", get(podcasts::list_new_episodes))
         .route(
             "/podcasts/episodes/{id}/fetch",
             post(podcasts::fetch_episode),

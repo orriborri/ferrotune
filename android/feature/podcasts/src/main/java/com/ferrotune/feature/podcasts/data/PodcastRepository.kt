@@ -21,8 +21,13 @@ class PodcastRepository @Inject constructor(
     suspend fun subscription(subscriptionId: Long): PodcastSubscriptionInfo? =
         subscriptions().subscriptions.firstOrNull { it.id == subscriptionId }
 
-    fun episodes(subscriptionId: Long, includeDiscarded: Boolean) =
+    /** A null [subscriptionId] pages the New Episodes of all Subscriptions. */
+    fun episodes(subscriptionId: Long?, includeDiscarded: Boolean) =
         PodcastEpisodesPagingSource(apiProvider, subscriptionId, includeDiscarded)
+
+    /** Every New Episode; the server caps a page at 500, far above 30 days of a home server's shows. */
+    suspend fun newEpisodes(): List<PodcastEpisodeView> =
+        apiCall { apiProvider.requireApi().newPodcastEpisodes(limit = 500, offset = 0) }.episodes
 
     /** Downloads the Episode for the caller unless a copy exists; returns it with its song. */
     suspend fun fetch(episodeId: Long): PodcastEpisodeView =

@@ -20,7 +20,11 @@ data class PodcastsUiState(
     val error: String? = null,
     val library: PodcastLibraryState = PodcastLibraryState.READY,
     val subscriptions: List<PodcastSubscriptionInfo> = emptyList(),
-)
+    /** New Episodes per Subscription id (GLOSSARY "New Episode"). */
+    val newCounts: Map<Long, Int> = emptyMap(),
+) {
+    val newTotal: Int get() = newCounts.values.sum()
+}
 
 /** The caller's Subscriptions for the Podcasts screen. Adding shows stays on the web. */
 @HiltViewModel
@@ -36,13 +40,16 @@ class PodcastsViewModel @Inject constructor(
 
     fun load() {
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, error = null) }
+            // A reload keeps the grid on screen; only the first load shows the spinner.
+            _uiState.update { it.copy(loading = it.subscriptions.isEmpty(), error = null) }
             try {
                 val response = repository.subscriptions()
+                val newEpisodes = if (response.subscriptions.isEmpty()) emptyList() else repository.newEpisodes()
                 _uiState.value = PodcastsUiState(
                     loading = false,
                     library = response.library,
                     subscriptions = response.subscriptions,
+                    newCounts = newEpisodes.groupingBy { it.subscriptionId }.eachCount(),
                 )
             } catch (e: CancellationException) {
                 throw e

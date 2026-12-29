@@ -63,7 +63,7 @@ import com.ferrotune.feature.podcasts.data.htmlToText
 private val SHOW_BACKDROP = Color(0x338B5CF6)
 private val SHOW_ICON_GRADIENT = listOf(Color(0xFF8B5CF6), Color(0xFF5B21B6))
 
-/** Web Podcast page: one Subscription's header and its Episodes, newest first. */
+/** Web Podcast page: one Subscription's header and its Episodes, newest first; or the New Episodes of all shows. */
 @Composable
 fun PodcastShowScreen(
     onBack: () -> Unit,
@@ -92,8 +92,8 @@ fun PodcastShowScreen(
             item(key = "hero") {
                 DetailHero(backdropColor = SHOW_BACKDROP) {
                     DetailHeader(
-                        title = subscription?.title ?: subscription?.url.orEmpty(),
-                        label = "Podcast",
+                        title = if (state.newEpisodes) "New episodes" else subscription?.title ?: subscription?.url.orEmpty(),
+                        label = if (state.newEpisodes) "Podcasts" else "Podcast",
                         subtitle = subscription?.author?.takeIf { it.isNotBlank() },
                         coverModel = subscription?.artwork,
                         coverPlaceholder = Icons.Filled.Podcasts,
@@ -108,7 +108,7 @@ fun PodcastShowScreen(
             when {
                 state.loading -> item(key = "loading") { LoadingState() }
                 state.error != null -> item(key = "error") { ErrorState(message = state.error!!) }
-                subscription == null -> item(key = "missing") {
+                !state.newEpisodes && subscription == null -> item(key = "missing") {
                     EmptyState(
                         message = "Podcast not found",
                         icon = Icons.Filled.Podcasts,
@@ -117,7 +117,7 @@ fun PodcastShowScreen(
                 }
 
                 else -> {
-                    item(key = "filters") {
+                    if (!state.newEpisodes) item(key = "filters") {
                         Row(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -140,7 +140,11 @@ fun PodcastShowScreen(
                         }
 
                         refreshing is LoadState.NotLoading && episodes.itemCount == 0 -> item(key = "episodes-empty") {
-                            EmptyState(message = "No episodes to show", icon = Icons.Filled.Podcasts)
+                            EmptyState(
+                                message = if (state.newEpisodes) "No new episodes" else "No episodes to show",
+                                icon = Icons.Filled.Podcasts,
+                                description = "Unplayed episodes from the last 30 days show here".takeIf { state.newEpisodes },
+                            )
                         }
 
                         else -> {
@@ -151,6 +155,7 @@ fun PodcastShowScreen(
                                 episodes[index]?.let { episode ->
                                     EpisodeRow(
                                         episode = episode,
+                                        showTitle = if (state.newEpisodes) state.shows[episode.subscriptionId]?.title else null,
                                         downloaded = episode.songId != null && episode.songId in downloaded,
                                         fetching = episode.id in fetching,
                                         onPlay = { viewModel.play(episode) },
@@ -169,13 +174,14 @@ fun PodcastShowScreen(
     }
 
     val episode = sheetEpisode
+    val show = episode?.let { state.shows[it.subscriptionId] } ?: subscription
     MediaActionSheet(
         expanded = episode != null,
         onDismiss = { sheetEpisode = null },
         title = episode?.title,
-        subtitle = subscription?.title,
-        coverModel = episode?.artworkUrl ?: subscription?.artwork,
-        seed = subscription?.id?.toString(),
+        subtitle = show?.title,
+        coverModel = episode?.artworkUrl ?: show?.artwork,
+        seed = show?.id?.toString(),
         placeholder = Icons.Filled.Podcasts,
         actions = episode?.let { ep ->
             val isDownloaded = ep.songId != null && ep.songId in downloaded
@@ -207,6 +213,8 @@ fun PodcastShowScreen(
 @Composable
 private fun EpisodeRow(
     episode: PodcastEpisodeView,
+    /** The show's name, on lists that mix shows. */
+    showTitle: String?,
     downloaded: Boolean,
     fetching: Boolean,
     onPlay: () -> Unit,
@@ -216,6 +224,7 @@ private fun EpisodeRow(
     val notes = remember(episode.showNotes) { episode.showNotes?.let { htmlToText(it) }?.takeIf { it.isNotEmpty() } }
     val duration = episode.durationSeconds?.takeIf { it > 0 }
     val meta = listOfNotNull(
+        showTitle,
         formatPublishedDate(episode.publishedAt),
         duration?.let { formatTotalDuration(it) },
     ).joinToString(" • ")

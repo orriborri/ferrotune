@@ -110,6 +110,7 @@ object Routes {
     const val DOWNLOADS = "downloads"
     const val PODCASTS = "podcasts"
     const val PODCAST = "podcast/{subscriptionId}"
+    const val NEW_EPISODES = "podcasts/new"
     const val SETTINGS = "settings"
     const val HOME_LAYOUT_SETTINGS = "settings/home"
     const val HOME_SECTION = "home_section/{sectionId}"
@@ -433,12 +434,17 @@ private fun FerrotuneAppContent(
                 screen(Routes.PODCASTS) {
                     PodcastsScreen(
                         onOpenPodcast = { navController.navigate(Routes.podcast(it)) },
+                        onOpenNewEpisodes = { navController.navigate(Routes.NEW_EPISODES) },
                     )
                 }
                 screen(
                     route = Routes.PODCAST,
                     arguments = listOf(navArgument("subscriptionId") { type = NavType.LongType }),
                 ) {
+                    PodcastShowScreen(onBack = { navController.popBackStack() })
+                }
+                // Same screen without a subscriptionId: the New Episodes of all shows.
+                screen(Routes.NEW_EPISODES) {
                     PodcastShowScreen(onBack = { navController.popBackStack() })
                 }
                 screen(Routes.SETTINGS) {

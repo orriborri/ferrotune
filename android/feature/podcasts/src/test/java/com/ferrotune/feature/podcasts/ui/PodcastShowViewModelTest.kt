@@ -3,6 +3,10 @@ package com.ferrotune.feature.podcasts.ui
 import androidx.lifecycle.SavedStateHandle
 import com.ferrotune.core.actions.UserMessages
 import com.ferrotune.core.network.generated.PodcastEpisodeView
+import com.ferrotune.core.network.generated.PodcastLibraryState
+import com.ferrotune.core.network.generated.PodcastRetention
+import com.ferrotune.core.network.generated.PodcastSubscriptionInfo
+import com.ferrotune.core.network.generated.PodcastSubscriptionsResponse
 import com.ferrotune.core.testing.FakeApiProvider
 import com.ferrotune.core.testing.FakeFerrotuneApi
 import com.ferrotune.core.testing.FakePlaybackStarter
@@ -82,6 +86,44 @@ class PodcastShowViewModelTest {
             downloads = downloads,
             messages = UserMessages(),
         )
+    }
+
+    @Test
+    fun withoutASubscriptionItLoadsAllShowsForTheNewEpisodesList() {
+        val show = PodcastSubscriptionInfo(
+            id = 3,
+            url = "https://feeds.example.test/3.xml",
+            title = "Show 3",
+            author = null,
+            artwork = null,
+            website = null,
+            description = null,
+            lastCheckedAt = null,
+            lastError = null,
+            retention = PodcastRetention.ARCHIVE,
+            rollingCount = null,
+            backlogCount = null,
+            paused = false,
+            playbackSpeed = 1.0,
+            labels = emptyList(),
+            subscribedAt = "2026-01-01T00:00:00Z",
+        )
+        val api = FakeFerrotuneApi(
+            onPodcastSubscriptions = {
+                PodcastSubscriptionsResponse(PodcastLibraryState.READY, listOf(show), personSearch = false)
+            },
+        )
+        val newList = PodcastShowViewModel(
+            savedStateHandle = SavedStateHandle(),
+            repository = PodcastRepository(FakeApiProvider(api)),
+            playbackStarter = playbackStarter,
+            downloads = downloads,
+            messages = UserMessages(),
+        )
+
+        val state = newList.uiState.value
+        assertTrue(state.newEpisodes)
+        assertEquals("Show 3", state.shows[3L]?.title)
     }
 
     @Test

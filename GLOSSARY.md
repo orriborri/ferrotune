@@ -79,3 +79,7 @@ _Avoid_: Finished, listened
 **Discarded**:
 An Episode a user no longer wants. It is hidden from that user and leaves their offline downloads; it is no longer Wanted by them.
 _Avoid_: Deleted, removed
+
+**New Episode**:
+An Episode of one of the user's Subscriptions, published in the last 30 days, that the user has not Played or Discarded. It need not be Downloaded. The Android app lists New Episodes across all shows above the show grid.
+_Avoid_: Unplayed, inbox

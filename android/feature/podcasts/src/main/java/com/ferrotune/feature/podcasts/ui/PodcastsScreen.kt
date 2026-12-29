@@ -9,12 +9,19 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.Podcasts
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.compose.foundation.clickable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -37,10 +44,13 @@ private val PODCASTS_ICON_GRADIENT = listOf(Color(0xFF8B5CF6), Color(0xFF5B21B6)
 @Composable
 fun PodcastsScreen(
     onOpenPodcast: (Long) -> Unit,
+    onOpenNewEpisodes: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: PodcastsViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    // Back from a show or the New Episodes list, the counts may have changed.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.load() }
     Scaffold(
         modifier = modifier,
         contentWindowInsets = WindowInsets(0),
@@ -99,8 +109,31 @@ fun PodcastsScreen(
                             )
                         }
                     }
+                    item(key = "new-episodes", span = { GridItemSpan(maxLineSpan) }) {
+                        ListItem(
+                            headlineContent = { Text("New episodes") },
+                            supportingContent = {
+                                Text(
+                                    when (state.newTotal) {
+                                        0 -> "Nothing new in the last 30 days"
+                                        1 -> "1 unplayed from the last 30 days"
+                                        else -> "${state.newTotal} unplayed from the last 30 days"
+                                    },
+                                )
+                            },
+                            leadingContent = { Icon(Icons.Filled.NewReleases, contentDescription = null) },
+                            trailingContent = {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
+                            },
+                            modifier = Modifier.clickable(onClick = onOpenNewEpisodes),
+                        )
+                    }
                     items(state.subscriptions, key = { it.id }) { subscription ->
-                        SubscriptionCard(subscription, onClick = { onOpenPodcast(subscription.id) })
+                        SubscriptionCard(
+                            subscription,
+                            newCount = state.newCounts[subscription.id] ?: 0,
+                            onClick = { onOpenPodcast(subscription.id) },
+                        )
                     }
                 }
             }
@@ -109,12 +142,13 @@ fun PodcastsScreen(
 }
 
 @Composable
-private fun SubscriptionCard(subscription: PodcastSubscriptionInfo, onClick: () -> Unit) {
+private fun SubscriptionCard(subscription: PodcastSubscriptionInfo, newCount: Int, onClick: () -> Unit) {
     MediaCard(
         title = subscription.title ?: subscription.url,
         subtitle = listOfNotNull(
             subscription.author?.takeIf { it.isNotBlank() },
             "Paused".takeIf { subscription.paused },
+            "$newCount new".takeIf { newCount > 0 },
         ).joinToString(" • ").ifEmpty { null },
         coverModel = subscription.artwork,
         seed = subscription.id.toString(),

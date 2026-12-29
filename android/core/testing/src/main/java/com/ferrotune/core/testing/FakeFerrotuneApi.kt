@@ -165,6 +165,7 @@ open class FakeFerrotuneApi(
     private val onPodcastSubscriptions: () -> PodcastSubscriptionsResponse = { error("unused") },
     private val onPodcastEpisodes: (subscriptionId: Long, limit: Int, offset: Int, includeDiscarded: Boolean) -> PodcastEpisodesResponse =
         { _, _, _, _ -> error("unused") },
+    private val onNewPodcastEpisodes: (limit: Int, offset: Int) -> PodcastEpisodesResponse = { _, _ -> error("unused") },
     private val onFetchPodcastEpisode: (episodeId: Long) -> PodcastEpisodeView = { error("unused") },
     private val onDiscardPodcastEpisode: (episodeId: Long) -> Unit = { error("unused") },
     private val onSetPodcastEpisodePlayed: (episodeId: Long, played: Boolean) -> PodcastEpisodeView =
@@ -180,6 +181,9 @@ open class FakeFerrotuneApi(
         offset: Int,
         includeDiscarded: Boolean,
     ): PodcastEpisodesResponse = onPodcastEpisodes(subscriptionId, limit, offset, includeDiscarded)
+
+    override suspend fun newPodcastEpisodes(limit: Int, offset: Int): PodcastEpisodesResponse =
+        onNewPodcastEpisodes(limit, offset)
 
     override suspend fun fetchPodcastEpisode(episodeId: Long): PodcastEpisodeView = onFetchPodcastEpisode(episodeId)
 

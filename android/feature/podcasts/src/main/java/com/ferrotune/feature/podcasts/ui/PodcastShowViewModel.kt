@@ -33,10 +33,15 @@ data class PodcastShowUiState(
     val error: String? = null,
     /** Null after a load that succeeded means the caller is not subscribed to the show. */
     val subscription: PodcastSubscriptionInfo? = null,
+    /** True on the New Episodes list, which spans all of the caller's Subscriptions. */
+    val newEpisodes: Boolean = false,
+    /** The caller's Subscriptions by id, for naming each New Episode's show. */
+    val shows: Map<Long, PodcastSubscriptionInfo> = emptyMap(),
 )
 
 /**
- * One Subscription's Episodes and their actions. Each action refreshes the
+ * One Subscription's Episodes, or without a `subscriptionId` the New Episodes
+ * of all of them, and their actions. Each action refreshes the
  * list; the server's answer is the Episode's new state.
  */
 @HiltViewModel
@@ -47,7 +52,7 @@ class PodcastShowViewModel @Inject constructor(
     private val downloads: EpisodeDownloads,
     private val messages: UserMessages,
 ) : ViewModel() {
-    private val subscriptionId: Long = checkNotNull(savedStateHandle["subscriptionId"])
+    private val subscriptionId: Long? = savedStateHandle["subscriptionId"]
 
     private val _uiState = MutableStateFlow(PodcastShowUiState())
     val uiState: StateFlow<PodcastShowUiState> = _uiState.asStateFlow()
@@ -79,7 +84,15 @@ class PodcastShowViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(loading = true, error = null) }
             try {
-                _uiState.value = PodcastShowUiState(loading = false, subscription = repository.subscription(subscriptionId))
+                _uiState.value = if (subscriptionId == null) {
+                    PodcastShowUiState(
+                        loading = false,
+                        newEpisodes = true,
+                        shows = repository.subscriptions().subscriptions.associateBy { it.id },
+                    )
+                } else {
+                    PodcastShowUiState(loading = false, subscription = repository.subscription(subscriptionId))
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

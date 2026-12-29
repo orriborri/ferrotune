@@ -803,6 +803,48 @@ pub async fn list_episodes(
     Ok(Json(PodcastEpisodesResponse { episodes, total }))
 }
 
+/// How far back a New Episode's publish date may be (GLOSSARY "New Episode").
+const NEW_EPISODE_DAYS: i64 = 30;
+
+/// Whether the Episode counts as New for its subscriber: published within
+/// `NEW_EPISODE_DAYS` of `now`, not Played and not Discarded.
+fn is_new_episode(episode: &PodcastEpisodeView, now: DateTime<Utc>) -> bool {
+    !episode.played
+        && !episode.discarded
+        && episode
+            .published_at
+            .is_some_and(|at| now - at <= chrono::Duration::days(NEW_EPISODE_DAYS))
+}
+
+/// GET /api/podcasts/new-episodes - The caller's New Episodes across all
+/// their Subscriptions, newest first.
+// shortcut: builds every Subscription's full Episode list per call, fine for tens of shows; move the filter into SQL if it gets slow.
+pub async fn list_new_episodes(
+    user: AuthenticatedUser,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<ListPodcastEpisodesParams>,
+) -> FerrotuneApiResult<Json<PodcastEpisodesResponse>> {
+    let database = &state.database;
+    let now = Utc::now();
+    let mut new = Vec::new();
+    for subscription in podcasts::list_subscriptions_for_user(database, user.user_id).await? {
+        new.extend(
+            episode_views(database, &subscription)
+                .await?
+                .into_iter()
+                .filter(|episode| is_new_episode(episode, now)),
+        );
+    }
+    new.sort_by_key(|episode| Reverse((episode.published_at, episode.id)));
+    let total = new.len() as i64;
+    let episodes = new
+        .into_iter()
+        .skip(params.offset.unwrap_or(0) as usize)
+        .take(params.limit.unwrap_or(50).min(500) as usize)
+        .collect();
+    Ok(Json(PodcastEpisodesResponse { episodes, total }))
+}
+
 /// POST /api/podcasts/episodes/{id}/fetch - Lifts the caller's own Discard and
 /// downloads the Episode now unless a copy exists. Returns once it is there.
 pub async fn fetch_episode(
@@ -1065,6 +1107,36 @@ mod tests {
         assert_eq!(retention_settings(Rolling, Some(5)).unwrap(), Some(5));
         assert!(retention_settings(Rolling, None).is_err());
         assert!(retention_settings(Rolling, Some(0)).is_err());
+    }
+
+    #[test]
+    fn new_episodes_are_recent_unplayed_and_kept() {
+        let now = Utc::now();
+        let episode = |days_ago: Option<i64>, played: bool, discarded: bool| PodcastEpisodeView {
+            id: 1,
+            subscription_id: 1,
+            title: String::new(),
+            show_notes: None,
+            artwork_url: None,
+            published_at: days_ago.map(|days| now - chrono::Duration::days(days)),
+            duration_seconds: None,
+            season: None,
+            episode_number: None,
+            link: None,
+            song_id: None,
+            started: false,
+            played,
+            position_ms: 0,
+            discarded,
+            fetched: false,
+            playback_speed: 1.0,
+        };
+        assert!(is_new_episode(&episode(Some(0), false, false), now));
+        assert!(is_new_episode(&episode(Some(30), false, false), now));
+        assert!(!is_new_episode(&episode(Some(31), false, false), now));
+        assert!(!is_new_episode(&episode(None, false, false), now));
+        assert!(!is_new_episode(&episode(Some(1), true, false), now));
+        assert!(!is_new_episode(&episode(Some(1), false, true), now));
     }
 
     #[test]

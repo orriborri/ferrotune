@@ -561,6 +561,13 @@ interface FerrotuneApi {
         @Query("includeDiscarded") includeDiscarded: Boolean,
     ): PodcastEpisodesResponse
 
+    /** The caller's New Episodes across all Subscriptions, newest first (GLOSSARY "New Episode"). */
+    @GET("api/podcasts/new-episodes")
+    suspend fun newPodcastEpisodes(
+        @Query("limit") limit: Int,
+        @Query("offset") offset: Int,
+    ): PodcastEpisodesResponse
+
     /** Downloads the Episode for the caller (lifting their own Discard) and returns it with its song. */
     @POST("api/podcasts/episodes/{id}/fetch")
     suspend fun fetchPodcastEpisode(@Path("id") episodeId: Long): PodcastEpisodeView
